@@ -10,6 +10,8 @@
     "enabled": "已启用",
     "disabled": "已停用",
     "missingImileToken": "缺少 iMile token",
+    "vendorCount": "{{count}} 家供应商",
+    "threshold": "低于 {{threshold}}% 标红",
     "scheduleSummary": "每{{weekdays}}，在 {{times}} 自动获取前一日司机运单，低于 {{threshold}}% 标红告警 · 已选 {{vendorCount}} 家供应商",
     "switchOn": "启用",
     "switchOff": "停用",

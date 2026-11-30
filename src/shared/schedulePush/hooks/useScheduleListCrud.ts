@@ -34,7 +34,8 @@ export function useScheduleListCrud<TSchedule extends { id: string }, TDraft>(
   messages: ScheduleListCrudMessages,
 ) {
   const [schedules, setSchedules] = useState<TSchedule[]>([])
-  const [schedulesLoading, setSchedulesLoading] = useState(false)
+  // 挂载后立刻拉列表。初始 true，避免第一帧把「还在加载」画成空状态。
+  const [schedulesLoading, setSchedulesLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [togglingIds, setTogglingIds] = useState<Set<string>>(new Set())
   const [drawerOpen, setDrawerOpen] = useState(false)

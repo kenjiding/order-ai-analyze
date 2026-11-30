@@ -1,9 +1,9 @@
-import { Button, Checkbox, Drawer, TimePicker } from 'antd'
+import { Button, Drawer, TimePicker } from 'antd'
 import dayjs from 'dayjs'
 import { Clock, Save, Ticket } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Plus, X } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { StationSelect } from '../../../components/Layout/StationSelect'
 import {
@@ -12,6 +12,7 @@ import {
   SupplierPushSelectionGrid,
   type SupplierPushConfig,
 } from '../../../shared/supplierPushConfig'
+import { PushWeekdayPicker } from '../../../shared/schedulePush'
 import { showToast } from '../../../utils/toast'
 import type { PushTimeSlot, WeekdayNum, WorkOrderPushSchedule, WorkOrderPushScheduleDraft } from '../workOrderPushTypes'
 
@@ -72,15 +73,6 @@ export function WorkOrderPushScheduleDrawer({
 }: Props) {
   const { t } = useTranslation('workOrderPush')
   const { t: tc } = useTranslation('common')
-
-  const weekdays = useMemo(
-    () =>
-      ([1, 2, 3, 4, 5, 6, 7] as WeekdayNum[]).map((value) => ({
-        value,
-        label: t(`weekday.${value}`),
-      })),
-    [t],
-  )
 
   const [stationCode, setStationCode] = useState('')
   const [selectedWeekdays, setSelectedWeekdays] = useState<WeekdayNum[]>([])
@@ -170,21 +162,14 @@ export function WorkOrderPushScheduleDrawer({
           description={t('drawer.scheduleConfigDesc')}
         >
           <div className="divide-y divide-[var(--admin-line)]">
-            <div className="flex items-center gap-4 py-3 first:pt-0">
-              <span className="w-16 shrink-0 text-xs font-medium text-slate-500">{t('drawer.pushWeekdays')}</span>
-              <Checkbox.Group
+            <div className="py-3 first:pt-0">
+              <PushWeekdayPicker
                 value={selectedWeekdays}
                 disabled={saving}
-                onChange={(vals) => setSelectedWeekdays(vals as WeekdayNum[])}
-              >
-                <div className="flex flex-wrap gap-x-4 gap-y-1">
-                  {weekdays.map((day) => (
-                    <Checkbox key={day.value} value={day.value}>
-                      <span className="text-sm">{day.label}</span>
-                    </Checkbox>
-                  ))}
-                </div>
-              </Checkbox.Group>
+                label={t('drawer.pushWeekdays')}
+                dayLabel={(day) => t(`weekday.${day}`)}
+                onChange={setSelectedWeekdays}
+              />
             </div>
 
             <div className="flex items-start gap-4 py-3 last:pb-0">

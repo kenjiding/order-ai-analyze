@@ -10,6 +10,8 @@
     "enabled": "已启用",
     "disabled": "已停用",
     "missingImileToken": "缺少 iMile token",
+    "vendorCount": "{{count}} 家供应商",
+    "buckets": "滞留 {{buckets}}",
     "scheduleSummary": "每{{weekdays}}，在 {{times}} 统计滞留 {{buckets}} 的滞留订单 · 已选 {{vendorCount}} 家供应商",
     "switchOn": "启用",
     "switchOff": "停用",

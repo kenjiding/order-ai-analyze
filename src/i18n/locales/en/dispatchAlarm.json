@@ -10,6 +10,8 @@
     "enabled": "Enabled",
     "disabled": "Disabled",
     "missingImileToken": "Missing iMile token",
+    "vendorCount": "{{count}} vendors",
+    "threshold": "Below {{threshold}}% flagged",
     "scheduleSummary": "Every {{weekdays}} at {{times}}, fetch prior-day courier waybills; below {{threshold}}% flagged red · {{vendorCount}} vendor(s) selected",
     "switchOn": "On",
     "switchOff": "Off",

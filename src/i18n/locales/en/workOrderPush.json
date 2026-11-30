@@ -10,6 +10,7 @@
     "enabled": "Enabled",
     "disabled": "Disabled",
     "missingImileToken": "Missing iMile token",
+    "vendorCount": "{{count}} vendors",
     "scheduleSummary": "Every {{weekdays}} at {{times}}, check open tickets once per slot and push when found · {{vendorCount}} vendor(s) selected",
     "switchOn": "On",
     "switchOff": "Off",

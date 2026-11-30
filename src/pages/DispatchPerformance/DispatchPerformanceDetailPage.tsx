@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Alert, Button, DatePicker, Popconfirm, Segmented, Select, Tag, Tooltip } from 'antd'
+import { Alert, Button, DatePicker, Popconfirm, Segmented, Select, Tooltip } from 'antd'
 import { AlertTriangle, ArrowLeft, Download, RefreshCw, Send, Zap } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -36,16 +36,16 @@ function SummaryTile({
   tone?: 'default' | 'warn'
 }) {
   return (
-    <div className="rounded-lg border border-[var(--admin-border)] bg-[var(--admin-surface-soft)] px-4 py-3">
-      <div className="text-xs text-slate-500">{label}</div>
+    <div className="min-w-0 px-5 py-3">
+      <div className="text-xs text-[#65758b]">{label}</div>
       <div
-        className={`mt-1 text-2xl font-semibold tabular-nums ${
-          tone === 'warn' ? 'text-amber-600' : 'text-slate-950'
+        className={`mt-1 text-xl font-medium tabular-nums leading-none ${
+          tone === 'warn' ? 'text-[#9a6b2f]' : 'text-[#223247]'
         }`}
       >
         {value}
       </div>
-      {hint ? <div className="mt-0.5 text-xs text-slate-400">{hint}</div> : null}
+      {hint ? <div className="mt-1 truncate text-xs text-slate-400">{hint}</div> : null}
     </div>
   )
 }
@@ -63,7 +63,7 @@ function SummaryTiles({
 }) {
   const { quadrant } = overall
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+    <div className="grid grid-cols-2 divide-x divide-y divide-[var(--admin-line)] border-t border-[var(--admin-line)] lg:grid-cols-4 lg:divide-y-0">
       <SummaryTile
         label={t('detail.before11HubExitRate')}
         value={formatRate(overall.before11Rate)}
@@ -127,20 +127,19 @@ function SettleProgress({
             </div>
           }
         >
-          <Tag
-            color={
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-xs ${
               batch.dispatchSettled
-                ? 'success'
+                ? 'bg-[var(--admin-accent-soft)] text-[#1f6f68]'
                 : batch.dispatchOverdue
-                  ? 'error'
+                  ? 'bg-[#fbf6ef] text-[#8a5a2b]'
                   : batch.exitSettled
-                    ? 'processing'
-                    : 'default'
-            }
-            className="m-0 font-mono text-xs"
+                    ? 'bg-[var(--admin-sky-soft)] text-[#25526e]'
+                    : 'border border-[var(--admin-line)] text-slate-500'
+            }`}
           >
             {batch.arrivalDate.slice(5)}
-          </Tag>
+          </span>
         </Tooltip>
       ))}
     </div>
@@ -178,31 +177,31 @@ export default function DispatchPerformanceDetailPage() {
   }
 
   return (
-    <div className="admin-page space-y-5">
+    <div className="admin-page space-y-4">
       <div className="admin-panel overflow-hidden">
-        <div className="admin-section-title flex flex-wrap items-start justify-between gap-4 bg-[var(--admin-surface-soft)]">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--admin-line)] bg-[var(--admin-surface-soft)] px-5 py-3">
+          <div className="flex min-w-0 items-center gap-2">
             <Button
-              type="link"
-              className="!px-0"
+              type="text"
               icon={<ArrowLeft className="h-4 w-4" />}
               onClick={() => navigate('/dispatch-performance')}
-            >
-              {t('detail.backToList', { ns: 'dispatchPerformance' })}
-            </Button>
-            <h2 className="admin-title mt-1 flex flex-wrap items-center gap-2">
-              {config?.stationName || config?.stationCode || t('detail.fallbackTitle', { ns: 'dispatchPerformance' })}
+              aria-label={t('detail.backToList', { ns: 'dispatchPerformance' })}
+            />
+            <h2 className="flex min-w-0 flex-wrap items-baseline gap-2 text-lg font-medium text-[#223247]">
+              <span className="truncate">
+                {config?.stationName || config?.stationCode || t('detail.fallbackTitle', { ns: 'dispatchPerformance' })}
+              </span>
               {config ? (
-                <span className="font-mono text-sm font-normal text-slate-400">
-                  {config.stationCode}
-                </span>
+                <span className="font-mono text-sm font-normal text-slate-400">{config.stationCode}</span>
               ) : null}
               {config && !config.isEnabled ? (
-                <Tag color="default">{t('detail.disabled', { ns: 'dispatchPerformance' })}</Tag>
+                <span className="rounded bg-white px-1.5 py-0.5 text-xs font-normal text-slate-500">
+                  {t('detail.disabled', { ns: 'dispatchPerformance' })}
+                </span>
               ) : null}
             </h2>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Popconfirm
               title={t('detail.settleNowConfirmTitle', { ns: 'dispatchPerformance' })}
               description={
@@ -266,7 +265,7 @@ export default function DispatchPerformanceDetailPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4 px-6 py-4">
+        <div className="flex flex-wrap items-center gap-3 px-5 py-3">
           <RangePicker
             value={v.range}
             onChange={(dates) => {
@@ -299,6 +298,12 @@ export default function DispatchPerformanceDetailPage() {
             <SettleProgress batches={v.result.recentBatches} t={(key, opts) => t(key, { ns: 'dispatchPerformance', ...opts })} />
           ) : null}
         </div>
+        {v.result ? (
+          <SummaryTiles
+            overall={v.result.overall}
+            t={(key, opts) => t(key, { ns: 'dispatchPerformance', ...opts })}
+          />
+        ) : null}
       </div>
 
       {v.error ? <Alert type="error" showIcon message={v.error} /> : null}
@@ -310,10 +315,6 @@ export default function DispatchPerformanceDetailPage() {
 
       {v.result ? (
         <>
-          <SummaryTiles
-            overall={v.result.overall}
-            t={(key, opts) => t(key, { ns: 'dispatchPerformance', ...opts })}
-          />
           <SupplierRankingBoard
             suppliers={v.result.suppliers}
             weights={rankingWeights}

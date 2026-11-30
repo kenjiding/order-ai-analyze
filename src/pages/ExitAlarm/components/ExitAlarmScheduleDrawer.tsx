@@ -1,16 +1,16 @@
 import { Button, Checkbox, DatePicker, Drawer, Input, InputNumber, TimePicker } from 'antd'
 import dayjs from 'dayjs'
-import { AlarmClock, Clock, Plus, Save, Settings, Truck, X } from 'lucide-react'
+import { AlarmClock, Clock, Plus, Save, Settings, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { StationSelect } from '../../../components/Layout/StationSelect'
 import {
   SupplierMentionToggle,
-  SupplierPushSelectAllButtons,
-  SupplierPushSelectionGrid,
+  SupplierPushConfigSection,
   type SupplierPushConfig,
 } from '../../../shared/supplierPushConfig'
+import { PushWeekdayPicker } from '../../../shared/schedulePush'
 import { showToast } from '../../../utils/toast'
 import type {
   ExitAlarmSchedule,
@@ -93,15 +93,6 @@ export function ExitAlarmScheduleDrawer({
   const { t } = useTranslation('exitAlarm')
   const { t: tc } = useTranslation('common')
 
-  const weekdays = useMemo(
-    () =>
-      ([1, 2, 3, 4, 5, 6, 7] as WeekdayNum[]).map((value) => ({
-        value,
-        label: t(`weekday.${value}`),
-      })),
-    [t],
-  )
-
   const [stationCode, setStationCode] = useState('')
   const [selectedWeekdays, setSelectedWeekdays] = useState<WeekdayNum[]>([])
   const [pushTimes, setPushTimes] = useState<PushTimeSlot[]>([])
@@ -135,7 +126,6 @@ export function ExitAlarmScheduleDrawer({
   const handleTimeChange = (id: string, newTime: string) =>
     setPushTimes((prev) => prev.map((t) => (t.id === id ? { ...t, time: newTime } : t)))
 
-  const enabledIdSet = new Set(pushConfigIds)
   const catalogIdSet = new Set(catalogConfigs.map((config) => config.id))
 
   const handleConfirm = async () => {
@@ -190,7 +180,7 @@ export function ExitAlarmScheduleDrawer({
           <Button onClick={onClose} disabled={saving}>
             {tc('cancel')}
           </Button>
-          <Button type="primary" icon={<Save className="h-3.5 w-3.5" />} loading={saving} onClick={() => void handleConfirm()}>
+          <Button type="primary" icon={<Save className="h-4 w-4" />} loading={saving} onClick={() => void handleConfirm()}>
             {tc('confirm')}
           </Button>
         </div>
@@ -232,21 +222,14 @@ export function ExitAlarmScheduleDrawer({
 
         <FormSection icon={Clock} title={t('drawer.scheduleConfig')} description={t('drawer.scheduleConfigDesc')}>
           <div className="divide-y divide-[var(--admin-line)]">
-            <div className="flex items-center gap-4 py-3 first:pt-0">
-              <span className="w-16 shrink-0 text-xs font-medium text-slate-500">{t('drawer.pushWeekdays')}</span>
-              <Checkbox.Group
+            <div className="py-3 first:pt-0">
+              <PushWeekdayPicker
                 value={selectedWeekdays}
                 disabled={saving}
-                onChange={(vals) => setSelectedWeekdays(vals as WeekdayNum[])}
-              >
-                <div className="flex flex-wrap gap-x-4 gap-y-1">
-                  {weekdays.map((day) => (
-                    <Checkbox key={day.value} value={day.value}>
-                      <span className="text-sm">{day.label}</span>
-                    </Checkbox>
-                  ))}
-                </div>
-              </Checkbox.Group>
+                label={t('drawer.pushWeekdays')}
+                dayLabel={(day) => t(`weekday.${day}`)}
+                onChange={setSelectedWeekdays}
+              />
             </div>
 
             <div className="flex items-start gap-4 py-3 last:pb-0">
@@ -255,7 +238,7 @@ export function ExitAlarmScheduleDrawer({
                 {pushTimes.map((slot) => (
                   <div
                     key={slot.id}
-                    className="flex items-center gap-0.5 rounded-md border border-[var(--admin-line)] bg-[var(--admin-surface-soft)] pl-1 pr-0.5 transition-colors hover:border-[var(--admin-accent)]/40"
+                    className="flex items-center gap-0.5 rounded-md border border-[var(--admin-line)] bg-[var(--admin-surface-soft)] pl-1 pr-0.5"
                   >
                     <TimePicker
                       value={dayjs(slot.time, 'HH:mm')}
@@ -270,22 +253,17 @@ export function ExitAlarmScheduleDrawer({
                       }}
                     />
                     {!saving && (
-                      <button
+                      <Button
+                        type="text"
+                        aria-label={tc('delete')}
+                        icon={<X className="h-4 w-4" />}
                         onClick={() => handleRemoveTime(slot.id)}
-                        className="flex h-5 w-5 items-center justify-center rounded text-slate-300 transition-colors hover:bg-red-50 hover:text-red-400"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
+                      />
                     )}
                   </div>
                 ))}
                 {!saving && (
-                  <Button
-                    type="dashed"
-                    icon={<Plus className="h-3.5 w-3.5" />}
-                    onClick={handleAddTime}
-                    className="!border-[var(--admin-accent)]/40 !text-xs !text-[var(--admin-accent)] hover:!border-[var(--admin-accent)] hover:!bg-[var(--admin-accent-soft)]"
-                  >
+                  <Button type="dashed" icon={<Plus className="h-4 w-4" />} onClick={handleAddTime}>
                     {tc('add')}
                   </Button>
                 )}
@@ -334,34 +312,14 @@ export function ExitAlarmScheduleDrawer({
           </div>
         </FormSection>
 
-        <FormSection
-          icon={Truck}
+        <SupplierPushConfigSection
+          configs={catalogConfigs}
+          value={pushConfigIds}
+          onChange={setPushConfigIds}
+          disabled={saving}
+          catalogLoading={catalogLoading}
           title={t('drawer.vendorConfig')}
-          action={
-            <div className="flex items-center gap-3">
-              <SupplierPushSelectAllButtons
-                configs={catalogConfigs}
-                enabledIdSet={enabledIdSet}
-                disabled={saving}
-                saving={catalogLoading}
-                onToggle={(id, next) =>
-                  setPushConfigIds((prev) => (next ? [...prev, id] : prev.filter((x) => x !== id)))
-                }
-              />
-            </div>
-          }
-        >
-          <SupplierPushSelectionGrid
-            configs={catalogConfigs}
-            enabledIdSet={enabledIdSet}
-            disabled={saving}
-            saving={catalogLoading}
-            columns={4}
-            onToggle={(id, next) =>
-              setPushConfigIds((prev) => (next ? [...prev, id] : prev.filter((x) => x !== id)))
-            }
-          />
-        </FormSection>
+        />
       </div>
     </Drawer>
   )

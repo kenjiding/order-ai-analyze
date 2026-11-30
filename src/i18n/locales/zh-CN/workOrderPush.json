@@ -10,6 +10,7 @@
     "enabled": "已启用",
     "disabled": "已停用",
     "missingImileToken": "缺少 iMile token",
+    "vendorCount": "{{count}} 家供应商",
     "scheduleSummary": "每{{weekdays}}，在 {{times}} 各检查一次未处理工单，有则推送 · 已选 {{vendorCount}} 家供应商",
     "switchOn": "启用",
     "switchOff": "停用",

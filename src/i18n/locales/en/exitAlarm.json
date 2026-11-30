@@ -2,11 +2,13 @@
   "page": {
     "eyebrow": "SLA Monitoring",
     "title": "Dwell alert",
-    "enabledRatio": "Enabled / total",
-    "add": "Add dwell alert"
+    "enabledRatio": "Running",
+    "add": "Add"
   },
   "list": {
-    "empty": "No dwell alert schedules yet. Click \"Add dwell alert\" above to create one.",
+    "empty": "No dwell alerts yet. Use Add above.",
+    "vendorCount": "{{count}} vendors",
+    "clearancePrice": "Clearance ${{price}}/waybill",
     "enabled": "Enabled",
     "disabled": "Disabled",
     "missingImileToken": "Missing iMile token",
@@ -26,7 +28,7 @@
     "basicConfig": "Basic settings",
     "station": "Station",
     "arrivalScanTime": "Arrival scan window",
-    "arrivalScanHint": "Arrival scan window applies to push-now only",
+    "arrivalScanHint": "Push now only",
     "scheduleConfig": "Scheduled push",
     "scheduleConfigDesc": "Push weekdays / push times",
     "pushWeekdays": "Push weekdays",
@@ -35,9 +37,10 @@
     "otherConfig": "Other settings",
     "routeWhitelistPush": "Push route-code whitelist data",
     "clearancePrice": "Dwell clearance price",
-    "clearancePricePlaceholder": "Leave blank to omit clearance fees",
-    "importantNotice": "‼️Important notice‼️",
-    "importantNoticePlaceholder": "Appended verbatim at the bottom of the push card; mentions follow it when \"@ related contacts\" is checked",
+    "clearancePricePlaceholder": "Blank skips the fee",
+    "importantNotice": "Important notice",
+    "importantNoticeHint": "Appended as written at the end of the push card. Mentions follow it when @ related contacts is checked.",
+    "importantNoticePlaceholder": "Appended at the end of the card",
     "vendorConfig": "Vendor settings"
   },
   "weekday": {

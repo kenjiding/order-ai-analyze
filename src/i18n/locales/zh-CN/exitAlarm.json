@@ -2,11 +2,13 @@
   "page": {
     "eyebrow": "SLA Monitoring",
     "title": "滞留数据告警",
-    "enabledRatio": "已启用 / 总数",
-    "add": "添加滞留数据告警"
+    "enabledRatio": "在跑",
+    "add": "添加"
   },
   "list": {
-    "empty": "暂无滞留数据告警配置，点击右上角「添加滞留数据告警」新建",
+    "empty": "暂无滞留告警，点右上角添加",
+    "vendorCount": "{{count}} 家供应商",
+    "clearancePrice": "清货价 ${{price}}/件",
     "enabled": "已启用",
     "disabled": "已停用",
     "missingImileToken": "缺少 iMile token",
@@ -26,7 +28,7 @@
     "basicConfig": "基础配置",
     "station": "站点",
     "arrivalScanTime": "到件扫描时间",
-    "arrivalScanHint": "到件扫描时间只影响立即推送",
+    "arrivalScanHint": "只影响立刻推送",
     "scheduleConfig": "定时推送配置",
     "scheduleConfigDesc": "推送星期 / 推送时间点",
     "pushWeekdays": "推送星期",
@@ -35,9 +37,10 @@
     "otherConfig": "其他配置",
     "routeWhitelistPush": "路由码白名单数据推送",
     "clearancePrice": "滞留清货价",
-    "clearancePricePlaceholder": "不填则不推送清货费用",
+    "clearancePricePlaceholder": "不填则不推送",
     "importantNotice": "重要提醒",
-    "importantNoticePlaceholder": "填写后原样追加在推送卡片末尾；勾选「@ 相关人员」时 @ 人跟在提醒后面",
+    "importantNoticeHint": "原样追加在推送卡片末尾。勾选「@ 相关人员」时，@ 跟在这段文字后面",
+    "importantNoticePlaceholder": "追加在推送卡片末尾",
     "vendorConfig": "供应商配置"
   },
   "weekday": {

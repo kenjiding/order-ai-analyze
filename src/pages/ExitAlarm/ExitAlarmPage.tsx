@@ -14,23 +14,27 @@ export default function ExitAlarmPage() {
   return (
     <div className="admin-page space-y-5">
       <div className="admin-panel overflow-hidden">
-        <div className="admin-section-title flex flex-wrap items-start justify-between gap-4 bg-[var(--admin-surface-soft)]">
-          <div>
-            <div className="admin-eyebrow">{t('page.eyebrow')}</div>
-            <h2 className="admin-title mt-1 flex items-center gap-2">
-              <AlarmClock className="h-5 w-5 text-[var(--admin-accent)]" aria-hidden />
-              {t('page.title')}
-            </h2>
+        <div
+          className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+          style={{
+            background: 'linear-gradient(100deg, var(--admin-sky-soft) 0%, var(--admin-accent-soft) 100%)',
+          }}
+        >
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-white text-[var(--admin-accent)]">
+              <AlarmClock className="h-4 w-4" strokeWidth={1.5} aria-hidden />
+            </span>
+            <h2 className="text-lg font-medium text-[#223247]">{t('page.title')}</h2>
           </div>
           <div className="flex items-center gap-4">
-            <div className="flex flex-col items-end gap-1 text-right">
-              <div className="text-xs text-slate-500">{t('page.enabledRatio')}</div>
-              <div className="text-xl font-semibold tabular-nums text-slate-950">
+            <div className="rounded-lg bg-white/80 px-3 py-1 text-right">
+              <div className="text-xs text-[#25526e]">{t('page.enabledRatio')}</div>
+              <div className="text-xl font-medium tabular-nums text-[var(--admin-accent)]">
                 {enabledCount}
-                <span className="ml-1 text-sm font-normal text-slate-400">/ {v.schedules.length}</span>
+                <span className="ml-1 text-sm font-normal text-[#65758b]">/ {v.schedules.length}</span>
               </div>
             </div>
-            <Button type="primary" icon={<Plus className="h-4 w-4" />} onClick={v.openCreateDrawer}>
+            <Button type="primary" icon={<Plus className="h-4 w-4" strokeWidth={1.5} />} onClick={v.openCreateDrawer}>
               {t('page.add')}
             </Button>
           </div>
