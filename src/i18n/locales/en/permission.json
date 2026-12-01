@@ -10,6 +10,7 @@
   "menu:address-verify": "Address verification",
   "menu:new-merchant-monitor": "New merchant monitor",
   "menu:problem-package-audit": "Exception-parcel AI audit",
+  "menu:ai-analysis": "AI data analysis",
   "menu:vendor-analysis": "Vendor analytics",
   "menu:vendor-region-map": "Vendor region map",
   "menu:exit-alarm": "Dwell alert",

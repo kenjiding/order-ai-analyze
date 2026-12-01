@@ -1,0 +1,64 @@
+import { appendMessage } from '../../aiAnalysis/conversationRepository'
+import { createEventEmitter } from '../../aiAnalysis/agentRunEvents'
+import { runAgentOrchestrator, type AgentRunArtifact } from '../../aiAnalysis/core/orchestrator'
+import type { CollectedCapabilityResult } from '../../aiAnalysis/core/capability'
+import type { ChatMessage } from '../../aiAnalysis/types'
+import type { JobHandler } from '../types'
+
+export const AI_AGENT_RUN_JOB_TYPE = 'ai-agent.run'
+
+export type { AgentRunArtifact }
+
+type AiAgentRunPayload = {
+  conversationId?: string
+  messages?: ChatMessage[]
+  regionCode?: string
+  isSuperAdmin?: boolean
+  userId?: string
+  /** 上一次分析被暂停时留下的已收集数据，喂给这一轮的大脑模型自己判断要不要复用（见 aiAnalysisRouter.ts 的 /query） */
+  priorCheckpoint?: { collected: CollectedCapabilityResult[] }
+}
+
+/**
+ * 整条流水线（大脑模型自己决定调哪些数据能力、要不要链式组合、什么时候收尾）都在这里跑，
+ * 不再有"留在 HTTP 请求里同步跑一截"的特例——这样连最快的反问也能被同一套事件流看到"正在做"的过程。
+ */
+export const aiAgentRunHandler: JobHandler = {
+  type: AI_AGENT_RUN_JOB_TYPE,
+  async run(ctx) {
+    const payload = ctx.job.payload as AiAgentRunPayload
+    const messages = payload.messages ?? []
+    const regionCode = payload.regionCode ?? ''
+    const isSuperAdmin = Boolean(payload.isSuperAdmin)
+    const emit = createEventEmitter(ctx.reportProgress)
+
+    /** 不管哪种终态，都把"这一轮最终展示给用户的文案"原子 append 回对话历史，下一轮追问才能带上它 */
+    const finish = async (artifact: AgentRunArtifact) => {
+      if (payload.conversationId) {
+        const text =
+          artifact.status === 'done'
+            ? artifact.report
+            : artifact.status === 'clarify'
+              ? artifact.question
+              : artifact.status === 'paused'
+                ? artifact.summary
+                : artifact.message
+        await appendMessage(payload.conversationId, { role: 'assistant', content: text })
+      }
+      return { artifactPayload: artifact }
+    }
+
+    await emit('正在理解你的问题…')
+    const artifact = await runAgentOrchestrator(
+      messages,
+      regionCode,
+      isSuperAdmin,
+      payload.userId ?? '',
+      emit,
+      ctx.checkPauseRequested,
+      payload.priorCheckpoint,
+    )
+    await emit(artifact.status === 'paused' ? '已暂停' : '完成')
+    return finish(artifact)
+  },
+}

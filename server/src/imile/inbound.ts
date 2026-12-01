@@ -139,13 +139,13 @@ const INBOUND_EXPORT_COLUMN_MAP: Record<string, string> = {
   商家名称: 'clientName',
 }
 
-function buildInboundExportQueryContent(input: { startTime: string; endTime: string }): string {
+function buildInboundExportQueryContent(input: { startTime: string; endTime: string; waybillNos?: string[] }): string {
   return JSON.stringify({
     startTime: input.startTime,
     endTime: input.endTime,
     isLatest: 1,
     scanTypeList: INBOUND_QUERY_DEFAULTS.scanTypeList,
-    searchNoList: [],
+    searchNoList: input.waybillNos ?? [],
   })
 }
 
@@ -159,6 +159,8 @@ export async function queryImileInboundScansExport(input: {
   imileToken: string
   startTime: string
   endTime: string
+  /** 只查这些运单号的到件扫描记录（不传走原来的"按时间范围查全部"行为） */
+  waybillNos?: string[]
 }): Promise<{ ok: true; records: Record<string, string>[] } | InboundQueryError> {
   const token = normalizeImileToken(input.imileToken)
   const result = await fetchImileExportRows(

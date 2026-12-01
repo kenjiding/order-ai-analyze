@@ -708,6 +708,20 @@
       "when": 1785700000093,
       "tag": "0100_vendor_region_area_signals_commercial_building",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1785700000095,
+      "tag": "0101_ai_agent_conversations",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1785700000097,
+      "tag": "0102_jobs_pause_requested_at",
+      "breakpoints": true
     }
   ]
 }

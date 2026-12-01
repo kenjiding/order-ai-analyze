@@ -14,6 +14,8 @@ export type JobHandlerContext = {
   job: Job
   signal: AbortSignal
   reportProgress: (progress: JobProgress) => Promise<void>
+  /** 协作式暂停标志：handler 在安全的检查点自己调用，命中就应该尽快优雅收尾，不是被强制中断 */
+  checkPauseRequested: () => Promise<boolean>
 }
 
 export type JobHandler = {

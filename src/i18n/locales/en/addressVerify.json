@@ -47,6 +47,8 @@
   "noRouteCodeData": "Please fetch inbound data first",
   "startAnalyze": "Start Analysis",
   "analyzing": "Analyzing…",
+  "analyzingProgress": "Analyzing {{done}}/{{total}}",
+  "analyzeBatchFailed": "Analyzed {{done}}/{{total}}; the next batch failed: {{error}}",
   "exportSelected": "Export Selected ({{count}})",
   "exportSheetName": "Import Template",
   "exportFileNamePrefix": "address_verify_import_",

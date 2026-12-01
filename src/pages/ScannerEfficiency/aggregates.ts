@@ -15,6 +15,18 @@ const SCANNER_RELIABILITY_BASE_SCAN_COUNT = 1100
 const SCANNER_RELIABILITY_BASE_EFFECTIVE_HOURS = 2.35
 
 /**
+ * 总扫描量疲劳系数。可靠度权重在一人日扫描量处封顶，只说明样本够不够；
+ * 封顶之后扫得越多越累，同样的票/小时更难维持，按「个人总扫描量 / 团队人均」上修。
+ * 人均为 1；约 4 倍人均封顶 +15%，约 1/4 人均封底 -15%。
+ * ponytail: ±15% 与 0.2 增益是经验上限，不是实测疲劳曲线；要标定就换成校准脚本给出的指数。
+ */
+export function scanVolumeFatigueFactor(scanCount: number, teamAverageScanCount: number): number {
+  if (!(scanCount > 0) || !(teamAverageScanCount > 0)) return 1
+  const factor = 1 + 0.2 * (Math.sqrt(scanCount / teamAverageScanCount) - 1)
+  return Math.min(1.15, Math.max(0.85, factor))
+}
+
+/**
  * 菜鸟件相对普通件的分拣难度比率（0~1）。
  * 0.72 表示菜鸟件仅需普通件 72% 的时间/精力，差值 0.28 即为"难度折扣幅度"。
  * 推导依据：扛开箱（35s/箱，菜鸟40件/箱 vs 普通12件/箱）+ 单件分拣（5s）+ 换笼子（60s/次，菜鸟120件/笼 vs 普通50件/笼）
@@ -846,6 +858,7 @@ export function buildScannerEfficiency(rows: ParsedScanRow[], settings: ScanSett
   const cainiaoShareTeam = totalScanCountAll > 0 ? totalCainiaoCountAll / totalScanCountAll : 0
   // 团队平均难度指数：菜鸟件按 CAINIAO_DIFFICULTY_RATIO 折算难度
   const difficultyTeam = 1 - (1 - CAINIAO_DIFFICULTY_RATIO) * cainiaoShareTeam
+  const teamAverageScanCount = scannerTotalMap.size > 0 ? totalScanCountAll / scannerTotalMap.size : 0
 
   // Step 2: 按个人菜鸟占比计算难度修正因子，并得到菜鸟修正后的效率
   const scannerTotalRows = Array.from(scannerTotalMap.values())
@@ -867,7 +880,10 @@ export function buildScannerEfficiency(rows: ParsedScanRow[], settings: ScanSett
       const rawFactor = difficultyTeam > 0 ? difficultyI / difficultyTeam : 1
       // 软限制 ±20%，防止极端菜鸟占比差异引起过度修正
       const cainiaoCorrectionFactor = Math.max(0.80, Math.min(1.20, rawFactor))
-      const cainiaoAdjustedEfficiency = adjustedEfficiency * cainiaoCorrectionFactor
+      const cainiaoAdjustedEfficiency =
+        adjustedEfficiency *
+        cainiaoCorrectionFactor *
+        scanVolumeFatigueFactor(item.scanCount, teamAverageScanCount)
 
       return {
         scanner: item.scanner,

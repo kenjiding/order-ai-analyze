@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { resolveOrchestratorDecision, type OrchestratorModelMessage } from './orchestrator'
+
+const capabilityIds = new Set(['dispatch24h', 'supplierConfig'])
+
+test('模型没调用任何工具（纯文本回复）→ clarify', () => {
+  const message: OrchestratorModelMessage = { content: '请问你想查哪个站点？' }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, { action: 'clarify', question: '请问你想查哪个站点？' })
+})
+
+test('调用已注册能力 → call_capability，带上原始参数', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'dispatch24h', arguments: JSON.stringify({ startDate: '2024-06-01' }) } }],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, { action: 'call_capability', toolCallId: 'c1', capabilityId: 'dispatch24h', rawArgs: { startDate: '2024-06-01' } })
+})
+
+test('调用未注册的工具名 → 防御性 clarify，不当成能力调用', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'not_a_real_tool', arguments: '{}' } }],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.equal(result.action, 'clarify')
+})
+
+test('调用 analyze_dataset → analyze_dataset，带上 datasetId/question', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'analyze_dataset', arguments: JSON.stringify({ datasetId: 'd1', question: '按供应商分组统计' } ) } }],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, { action: 'analyze_dataset', toolCallId: 'c1', datasetId: 'd1', question: '按供应商分组统计' })
+})
+
+test('调用 finish_answer → finish_answer', () => {
+  const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'finish_answer', arguments: '{}' } }] }
+  assert.deepEqual(resolveOrchestratorDecision(message, capabilityIds), { action: 'finish_answer', toolCallId: 'c1' })
+})
+
+test('调用 ask_user → ask_user，带上反问的问题', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ask_user', arguments: JSON.stringify({ question: '请问具体是哪个站点？' } ) } }],
+  }
+  assert.deepEqual(resolveOrchestratorDecision(message, capabilityIds), { action: 'ask_user', toolCallId: 'c1', question: '请问具体是哪个站点？' })
+})
+
+test('调用 ask_user 但没给 question → 用兜底问句，不传空字符串', () => {
+  const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ask_user', arguments: '{}' } }] }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.equal(result.action, 'ask_user')
+  if (result.action === 'ask_user') assert.ok(result.question.length > 0)
+})
+
+test('调用 report_unsupported → report_unsupported，带上 reason', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'report_unsupported', arguments: JSON.stringify({ reason: '问的是工资结算' } ) } }],
+  }
+  assert.deepEqual(resolveOrchestratorDecision(message, capabilityIds), { action: 'report_unsupported', toolCallId: 'c1', reason: '问的是工资结算' })
+})
+
+test('调用 direct_reply → direct_reply，带上要回的话（寒暄/骂人等非业务问题走这条，不走 report_unsupported）', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [{ id: 'c1', type: 'function', function: { name: 'direct_reply', arguments: JSON.stringify({ reply: '我是数据分析助手，有什么运单/供应商相关的问题可以问我～' } ) } }],
+  }
+  assert.deepEqual(resolveOrchestratorDecision(message, capabilityIds), {
+    action: 'direct_reply',
+    toolCallId: 'c1',
+    reply: '我是数据分析助手，有什么运单/供应商相关的问题可以问我～',
+  })
+})
+
+test('调用 direct_reply 但没给 reply → 用兜底问句，不传空字符串', () => {
+  const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'direct_reply', arguments: '{}' } }] }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.equal(result.action, 'direct_reply')
+  if (result.action === 'direct_reply') assert.ok(result.reply.length > 0)
+})
+
+test('工具参数不是合法 JSON → 当成空对象，不抛异常', () => {
+  const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'dispatch24h', arguments: '不是 json' } }] }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, { action: 'call_capability', toolCallId: 'c1', capabilityId: 'dispatch24h', rawArgs: {} })
+})

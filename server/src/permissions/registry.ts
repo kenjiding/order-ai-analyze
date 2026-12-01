@@ -30,6 +30,13 @@ export const PERMISSION_REGISTRY: PermissionDefinition[] = [
   { key: 'menu:new-merchant-monitor', type: 'menu', label: '新商家数据监控', description: '新商家货量与签收指标看板', sortOrder: 35 },
   { key: 'menu:problem-package-audit', type: 'menu', label: 'AI问题件审核', description: '问题件图片AI智能审核', sortOrder: 37 },
   {
+    key: 'menu:ai-analysis',
+    type: 'menu',
+    label: 'AI数据分析',
+    description: '自然语言问答式数据分析（试点：24H派签达标率）',
+    sortOrder: 36,
+  },
+  {
     key: 'menu:return-to-merchant-finish',
     type: 'menu',
     label: '退返商家完结',

@@ -131,21 +131,65 @@ export async function checkImileExportJobStatus(
   }
 }
 
-/** 步骤2：轮询任务列表，直到匹配 jobId 的任务行出现 outFilePath（完成）或 errorMsg（失败）。 */
+export type ExportJobPollOptions = {
+  intervalMs?: number
+  /** 连续这么多次轮询 outCount 都没有增长才放弃——用真实进度判断"卡住了"，不是数一个固定的总轮询次数 */
+  maxStalledAttempts?: number
+  /** 即使一直有进展也不无限等下去的最终兜底上限（次），ponytail: 固定值，不按 totalCount 自适应，真遇到超大导出常规超时再改 */
+  maxTotalAttempts?: number
+  /** 每次拿到新一轮状态（还没完成）时回调一次，供调用方往前端汇报"已导出 X/Y" */
+  onProgress?: (status: { outCount: number; totalCount: number; attempt: number }) => void | Promise<void>
+  /** 协作式中止钩子，每个 tick 检查一次——命中就提前结束轮询（见 POLL_ABORTED_STATUS，不是真的失败） */
+  shouldAbort?: () => boolean | Promise<boolean>
+}
+
+/** shouldAbort 命中时 pollImileExportJob 返回的 status——复用 ImileExportJobError 的形状，不单独开一个类型分支，
+ * 省得 fetchImileExportRows/fetchImileExportColumnValues 等既有调用方都要跟着改返回类型。
+ * 故意用负数：真实 HTTP 状态码永远是正数，这样不会跟 iMile 服务端真实返回的任何状态码撞上
+ * （比如 499 其实是 nginx 真会返回的"客户端提前断开"状态，用它当标记会把真实上游错误误判成用户暂停）。 */
+export const POLL_ABORTED_STATUS = -1
+
+/**
+ * 步骤2：轮询任务列表，直到匹配 jobId 的任务行出现 outFilePath（完成）或 errorMsg（失败）。
+ * 放弃条件按"真实进度"判断：outCount 连续 maxStalledAttempts 次都没有增长才算卡住，
+ * 不是不管有没有进展、轮询次数到了就报超时——否则导出数据量一大，正常进展中也会被误判成超时。
+ */
 export async function pollImileExportJob(
   token: string,
   page: ImileExportJobPage,
   params: { moduleId: number; userCode: string; jobType: number; bizType: number; jobId: string },
-  options?: { intervalMs?: number; maxAttempts?: number },
+  options?: ExportJobPollOptions,
 ): Promise<{ ok: true; outFilePath: string } | ImileExportJobError> {
   const intervalMs = options?.intervalMs ?? 2000
-  const maxAttempts = options?.maxAttempts ?? 40 // 封顶约 80s，避免无限轮询
+  const maxStalledAttempts = options?.maxStalledAttempts ?? 40 // 连续 80s 没有新进度才算卡住
+  const maxTotalAttempts = options?.maxTotalAttempts ?? 300 // 即使一直有进展，10 分钟兜底上限
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+  let lastOutCount = -1
+  let stalledCount = 0
+
+  for (let attempt = 0; attempt < maxTotalAttempts; attempt += 1) {
+    if (await options?.shouldAbort?.()) return { ok: false, status: POLL_ABORTED_STATUS, message: '已暂停' }
+
     const status = await checkImileExportJobStatus(token, page, params)
     if (!status.ok) return status
     if (status.done) return { ok: true, outFilePath: status.outFilePath }
-    if (attempt < maxAttempts - 1) await sleep(intervalMs)
+
+    await options?.onProgress?.({ outCount: status.outCount, totalCount: status.totalCount, attempt })
+
+    if (status.outCount > lastOutCount) {
+      lastOutCount = status.outCount
+      stalledCount = 0
+    } else {
+      stalledCount += 1
+      if (stalledCount >= maxStalledAttempts) {
+        return {
+          ok: false,
+          status: 504,
+          message: `导出任务轮询超时：已导出 ${status.outCount}/${status.totalCount}，连续 ${maxStalledAttempts} 次查询都没有新进展`,
+        }
+      }
+    }
+    await sleep(intervalMs)
   }
   return { ok: false, status: 504, message: '导出任务轮询超时，任务可能仍在处理中' }
 }
@@ -234,7 +278,7 @@ export async function fetchImileExportRows(
   page: ImileExportJobPage,
   job: { jobType: number; bizType: number; jobName: string; queryContent: string; moduleId: number; titles?: string },
   columnHeaderMap: Record<string, string>,
-  pollOptions?: { intervalMs?: number; maxAttempts?: number },
+  pollOptions?: ExportJobPollOptions,
 ): Promise<{ ok: true; rows: Record<string, string>[] } | ImileExportJobError> {
   const token2 = normalizeImileToken(token)
   const created = await createImileExportJob(token2, page, job)
@@ -265,7 +309,7 @@ export async function fetchImileExportColumnValues(
   page: ImileExportJobPage,
   job: { jobType: number; bizType: number; jobName: string; queryContent: string; moduleId: number },
   columnHeader: string,
-  pollOptions?: { intervalMs?: number; maxAttempts?: number },
+  pollOptions?: ExportJobPollOptions,
 ): Promise<{ ok: true; values: string[] } | ImileExportJobError> {
   const token2 = normalizeImileToken(token)
   const created = await createImileExportJob(token2, page, job)

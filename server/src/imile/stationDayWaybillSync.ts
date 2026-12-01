@@ -84,7 +84,7 @@ type CacheableWaybillPoint = Pick<
   | 'updatedAt'
 >
 
-function toCacheRow(row: CacheableWaybillPoint): Dispatch24hWaybillRow {
+export function toCacheRow(row: CacheableWaybillPoint): Dispatch24hWaybillRow {
   return {
     waybillNo: row.waybillNo,
     courier: row.courierName || undefined,

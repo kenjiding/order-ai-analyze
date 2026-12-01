@@ -38,6 +38,7 @@ import { attendanceWorkTimeRouter } from './routes/attendanceWorkTimeRouter'
 import { containerManagementRouter } from './routes/containerManagementRouter'
 import { packageLossMonitorRouter } from './routes/packageLossMonitorRouter'
 import { supplierConfigScopeRouter } from './routes/supplierConfigScopeRouter'
+import { aiAnalysisRouter } from './routes/aiAnalysisRouter'
 import { userPreferencesRouter } from './routes/userPreferencesRouter'
 import { priorityClientsRouter } from './routes/priorityClientsRouter'
 import { regionCalendarOverrideRouter } from './routes/regionCalendarOverrideRouter'
@@ -91,6 +92,7 @@ app.use('/api/efficiency-insight', requireAuth, efficiencyInsightRouter)
 app.use('/api/jobs', jobsRouter)
 app.use('/api/problem-audit', requireAuth, problemPackageAuditRouter)
 app.use('/api/vendor-analysis', requireAuth, vendorAnalysisRouter)
+app.use('/api/ai-analysis', requireAuth, aiAnalysisRouter)
 app.use('/api/vendor-region-map', requireAuth, vendorRegionMapRouter)
 // 供应商日报外部门户：凭分享 token 访问，不走登录鉴权
 app.use('/api/vendor-portal', vendorPortalRouter)

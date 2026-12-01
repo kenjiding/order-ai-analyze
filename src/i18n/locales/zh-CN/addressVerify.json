@@ -47,6 +47,8 @@
   "noRouteCodeData": "请先拉取入站数据",
   "startAnalyze": "开始分析",
   "analyzing": "分析中…",
+  "analyzingProgress": "分析中 {{done}}/{{total}}",
+  "analyzeBatchFailed": "已分析 {{done}}/{{total}} 单，下一批失败：{{error}}",
   "exportSelected": "导出选中（{{count}}）",
   "exportSheetName": "导入模板",
   "exportFileNamePrefix": "收件地址校验导入_",

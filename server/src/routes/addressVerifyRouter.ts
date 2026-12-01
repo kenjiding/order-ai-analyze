@@ -1,7 +1,8 @@
 import { Router, type Response } from 'express'
 import type { AuthenticatedRequest } from '../auth/middleware'
 import { readImileTokenFromRequest } from './imileAuth'
-import { getTrackProofImageUrl, queryImileTracks, type TrackEvent } from '../imile/track'
+import { getTrackProofImageUrl, queryImileTracks, type OrderQueryInfo, type TrackEvent } from '../imile/track'
+import { sleep } from '../imile/shared'
 import { fetchSortingGeocodingByWaybillNos } from '../imile/sortingGeocoding'
 import { AUS_TZ, localDateInTz } from '../imile/ausTimezone'
 import { reverseLookupPostcodeByPoint, reverseLookupSuburbByPoint } from '../vendorRegionMap/absPostcodePolygons'
@@ -13,6 +14,9 @@ export const addressVerifyRouter = Router()
 
 const MAX_ORDER_COUNT = 500
 const ABS_LOOKUP_CONCURRENCY = 5
+// ponytail: 轨迹查询并发会把网关打成「系统繁忙」。地址校验逐单查，单票失败不拖垮整批。
+// 若网关配额放开，可改回 queryImileTracks 一次传入整批。
+const TRACK_GAP_MS = 800
 
 export type AddressVerifyStatus = 'match' | 'mismatch' | 'unresolved' | 'no_coordinate'
 
@@ -77,29 +81,42 @@ addressVerifyRouter.post('/check', async (req: AuthenticatedRequest, res: Respon
       return
     }
 
-    // 收件信息（地址文本展示用）与分拣坐标互不依赖，并发拉取
-    const [trackResult, geocoded] = await Promise.all([
-      queryImileTracks(token, orderNos),
-      fetchSortingGeocodingByWaybillNos({
-        token,
-        waybillNos: orderNos,
-        dataDate: localDateInTz(Date.now(), AUS_TZ.Adelaide),
-        label: '收件地址校验',
-      }),
-    ])
-
-    if (!trackResult.ok) {
-      res.status(trackResult.status || 502).json({ error: trackResult.message })
-      return
+    // 轨迹接口对并发敏感：同一批里并发打会直接「系统繁忙」并让整批失败。逐单查，失败只记在该单上。
+    const trackInfo: Record<string, TrackEvent[]> = {}
+    const orderInfo: Record<string, OrderQueryInfo | null> = {}
+    const trackErrors = new Map<string, string>()
+    for (let i = 0; i < orderNos.length; i++) {
+      if (i > 0) await sleep(TRACK_GAP_MS)
+      const orderNo = orderNos[i]!
+      const trackResult = await queryImileTracks(token, [orderNo], {
+        busyRetryMax: 8,
+        busyRetryDelayMs: 2000,
+        busyRetryMaxDelayMs: 8000,
+      })
+      if (!trackResult.ok) {
+        trackErrors.set(orderNo, trackResult.message)
+        continue
+      }
+      Object.assign(trackInfo, trackResult.trackInfo)
+      Object.assign(orderInfo, trackResult.orderInfo)
     }
+
+    const geocoded = await fetchSortingGeocodingByWaybillNos({
+      token,
+      waybillNos: orderNos,
+      dataDate: localDateInTz(Date.now(), AUS_TZ.Adelaide),
+      label: '收件地址校验',
+    })
     if (!geocoded.ok) {
       res.status(geocoded.status || 502).json({ error: geocoded.message })
       return
     }
 
     const rows = await mapWithConcurrency(orderNos, ABS_LOOKUP_CONCURRENCY, async (orderNo): Promise<AddressVerifyRow> => {
-      const info = trackResult.orderInfo[orderNo]
-      const trackEvents = trackResult.trackInfo[orderNo] ?? []
+      const info = orderInfo[orderNo]
+      const trackEvents = trackInfo[orderNo] ?? []
+      const trackError = trackErrors.get(orderNo) ?? ''
+      const missingTrack = Boolean(trackError) && !info
       const base = {
         orderNo,
         merchantName: info?.merchantName ?? '',
@@ -119,7 +136,11 @@ addressVerifyRouter.post('/check', async (req: AuthenticatedRequest, res: Respon
           latitude: null,
           longitude: null,
           status: 'no_coordinate',
-          error: info ? '未查到该运单的分拣坐标（可能是较早期的订单）' : '未查到运单信息',
+          error: missingTrack
+            ? trackError
+            : info
+              ? '未查到该运单的分拣坐标（可能是较早期的订单）'
+              : '未查到运单信息',
           auPostBlocked: auPost.blocked,
           auPostReason: auPost.reason,
           auPostReported: false,
@@ -143,7 +164,7 @@ addressVerifyRouter.post('/check', async (req: AuthenticatedRequest, res: Respon
           latitude: coord.latitude,
           longitude: coord.longitude,
           status: 'unresolved',
-          error: '坐标未落在任何已知邮区边界内',
+          error: missingTrack ? trackError : '坐标未落在任何已知邮区边界内',
           auPostBlocked: auPost.blocked,
           auPostReason: auPost.reason,
           auPostReported: false,
@@ -159,8 +180,8 @@ addressVerifyRouter.post('/check', async (req: AuthenticatedRequest, res: Respon
         resolvedCity: resolvedCity ?? '',
         latitude: coord.latitude,
         longitude: coord.longitude,
-        status: match ? 'match' : 'mismatch',
-        error: '',
+        status: missingTrack ? 'unresolved' : match ? 'match' : 'mismatch',
+        error: missingTrack ? trackError : '',
         auPostBlocked: auPost.blocked,
         auPostReason: auPost.reason,
         auPostReported: false,

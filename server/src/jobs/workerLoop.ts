@@ -12,6 +12,7 @@ import {
   claimNextJob,
   completeJob,
   failJob,
+  isJobPauseRequested,
   recoverStaleRunningJobs,
   updateJobProgress,
 } from './queue'
@@ -31,6 +32,7 @@ async function executeJob(job: Job): Promise<void> {
       reportProgress: async (progress) => {
         await updateJobProgress(job.id, progress)
       },
+      checkPauseRequested: () => isJobPauseRequested(job.id),
     })
 
     const completed = await completeJob(job.id, result.artifactPayload ?? null)

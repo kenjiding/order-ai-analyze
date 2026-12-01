@@ -1,0 +1,403 @@
+import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions'
+import { createDeepSeekClient } from '../../openaiClient'
+import { buildLlmContext } from '../contextManager'
+import { composeFinalReport } from '../reportGenerator'
+import { listCapabilities } from '../toolRegistry'
+import type { ChatMessage } from '../types'
+import { BUSINESS_GLOSSARY } from './businessGlossary'
+import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
+import { buildCapabilityTool } from './schemaBuilder'
+import type { CapabilityDefinition, CollectedCapabilityResult } from './capability'
+
+/** 一次问答最多调用这么多次能力/analyzeDataset——硬上限，防止死循环/token 爆（仓库规则 6） */
+const MAX_ITERATIONS = 6
+
+export type AgentRunArtifact =
+  | { status: 'done'; report: string; results: CollectedCapabilityResult[] }
+  | { status: 'clarify'; question: string }
+  | { status: 'unsupported'; message: string }
+  /** 用户主动点了暂停：跟 done 一样是正常收尾（job 仍然是 succeeded），collected 带出去给下一轮继续用 */
+  | { status: 'paused'; summary: string; collected: CollectedCapabilityResult[] }
+
+const ANALYZE_DATASET_FN = 'analyze_dataset'
+const FINISH_ANSWER_FN = 'finish_answer'
+const ASK_USER_FN = 'ask_user'
+const REPORT_UNSUPPORTED_FN = 'report_unsupported'
+const DIRECT_REPLY_FN = 'direct_reply'
+
+const ANALYZE_DATASET_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: ANALYZE_DATASET_FN,
+    description:
+      '对之前某次能力调用返回的开放式数据集（datasetId）用自然语言提问，由代码生成器在全量数据上算出结果。' +
+      '只有当前问题没有现成能力能直接给出答案时才用这个，不要用它重新推导已经有能力直接计算好的指标（比如 24H 达标率）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        datasetId: { type: 'string', description: '之前某次能力调用结果里给的 datasetId' },
+        question: { type: 'string', description: '要在这批数据上回答的具体问题' },
+      },
+      required: ['datasetId', 'question'],
+    },
+  },
+}
+
+const FINISH_ANSWER_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: FINISH_ANSWER_FN,
+    description: '已经拿到足够回答用户问题的数据，调用这个结束流程并生成最终报告',
+    parameters: { type: 'object', properties: {} },
+  },
+}
+
+const ASK_USER_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: ASK_USER_FN,
+    description: '缺少关键信息（比如时间范围、具体站点/供应商）且翻遍对话历史也没法确定，需要反问用户时调用',
+    parameters: {
+      type: 'object',
+      properties: { question: { type: 'string', description: '要反问用户的具体问题' } },
+      required: ['question'],
+    },
+  },
+}
+
+const REPORT_UNSUPPORTED_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: REPORT_UNSUPPORTED_FN,
+    description: '当前问题完全不在任何已注册能力的支持范围内时调用',
+    parameters: {
+      type: 'object',
+      properties: { reason: { type: 'string', description: '为什么这个问题不在支持范围内' } },
+      required: ['reason'],
+    },
+  },
+}
+
+const DIRECT_REPLY_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: DIRECT_REPLY_FN,
+    description:
+      '用户这句话跟业务数据无关（寒暄、问你是谁/哪个AI、闲聊、骂人/情绪化发泄等），不需要查任何数据，' +
+      '直接友好礼貌地回复用户时调用。不要用 report_unsupported——那个是"问的是业务问题但没能力覆盖"，' +
+      '会把一大段能力列表甩给用户，对这种场合不合适。对骂人/不礼貌的话，保持平和礼貌，不要说教、不要重复对方的脏话。',
+    parameters: {
+      type: 'object',
+      properties: { reply: { type: 'string', description: '直接回给用户的话，简短、自然、友好' } },
+      required: ['reply'],
+    },
+  },
+}
+
+const FALLBACK_QUESTION = '没有理解你的问题，能换个说法再说一次吗？'
+
+/**
+ * 大脑模型返回消息里跟决策相关的那一小部分形状，不依赖 SDK 的完整类型，方便单测直接构造。
+ * 同 intentRouter.ts 原来的 RouterModelMessage 约定。
+ */
+export type OrchestratorModelMessage = {
+  content?: string | null
+  tool_calls?: Array<{ id: string; type: string; function?: { name: string; arguments: string } }>
+}
+
+export type OrchestratorDecision =
+  | { action: 'call_capability'; toolCallId: string; capabilityId: string; rawArgs: unknown }
+  | { action: 'analyze_dataset'; toolCallId: string; datasetId: string; question: string }
+  | { action: 'finish_answer'; toolCallId: string }
+  | { action: 'ask_user'; toolCallId: string; question: string }
+  | { action: 'report_unsupported'; toolCallId: string; reason: string }
+  | { action: 'direct_reply'; toolCallId: string; reply: string }
+  | { action: 'clarify'; question: string }
+
+function safeParseArgs(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw)
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * 纯函数：把大脑模型这一轮返回的消息（调没调工具、调了哪个）解析成下一步动作。
+ * 不碰网络，是循环里唯一值得单测的部分——LLM 调用本身（runAgentOrchestrator）照抄仓库里
+ * 其他 AI 调用点的约定，不额外做网络 mock。
+ */
+export function resolveOrchestratorDecision(
+  message: OrchestratorModelMessage | undefined,
+  capabilityIds: ReadonlySet<string>,
+): OrchestratorDecision {
+  const toolCall = message?.tool_calls?.[0]
+  const fn = toolCall?.type === 'function' ? toolCall.function : undefined
+  if (!fn || !toolCall) {
+    return { action: 'clarify', question: message?.content?.trim() || FALLBACK_QUESTION }
+  }
+  const args = safeParseArgs(fn.arguments)
+
+  if (fn.name === FINISH_ANSWER_FN) return { action: 'finish_answer', toolCallId: toolCall.id }
+  if (fn.name === ASK_USER_FN) {
+    const question = typeof args.question === 'string' && args.question.trim() ? args.question : FALLBACK_QUESTION
+    return { action: 'ask_user', toolCallId: toolCall.id, question }
+  }
+  if (fn.name === REPORT_UNSUPPORTED_FN) {
+    return { action: 'report_unsupported', toolCallId: toolCall.id, reason: typeof args.reason === 'string' ? args.reason : '' }
+  }
+  if (fn.name === DIRECT_REPLY_FN) {
+    const reply = typeof args.reply === 'string' && args.reply.trim() ? args.reply : FALLBACK_QUESTION
+    return { action: 'direct_reply', toolCallId: toolCall.id, reply }
+  }
+  if (fn.name === ANALYZE_DATASET_FN) {
+    return {
+      action: 'analyze_dataset',
+      toolCallId: toolCall.id,
+      datasetId: typeof args.datasetId === 'string' ? args.datasetId : '',
+      question: typeof args.question === 'string' ? args.question : '',
+    }
+  }
+  if (capabilityIds.has(fn.name)) {
+    return { action: 'call_capability', toolCallId: toolCall.id, capabilityId: fn.name, rawArgs: args }
+  }
+  // 防御分支：模型调用了一个注册表里不存在的工具名
+  return { action: 'clarify', question: FALLBACK_QUESTION }
+}
+
+function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): string {
+  const today = new Date()
+  const todayStr = today.toISOString().slice(0, 10)
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][today.getDay()]
+  return [
+    '你是一个数据分析 agent，负责理解用户关于运单/派签/供应商等业务数据的问题，自己决定调用哪些数据能力、' +
+      '要不要连续调用多个能力组合着回答，直到有足够信息给出答案。',
+    `今天是 ${todayStr}（${weekday}），遇到"上周""这个月"等相对时间，自己换算成绝对日期范围。`,
+    '已注册的数据能力（availableFields 是这个能力实际能拿到的全部字段——来自真实数据源的列名，不是人工挑的几个；' +
+      'description 只是举几个典型问法场景，不是字段穷举。判断某个问题这个能力能不能回答，要连 availableFields 一起看，' +
+      '不能因为 description 那句话没提到某个词就认定不支持——只要 availableFields 里有相关字段，就能调这个能力拿数据，' +
+      '再用 analyze_dataset 在这批数据上回答。availableFieldsMayBeIncomplete 为 true 的能力，它背后的上游接口本身没有' +
+      '固定字段结构，availableFields 列的只是已知的一部分，不是穷举——这种能力如果 description 讲的业务领域跟问题相关，' +
+      '即使 availableFields 里没明确列出问的那个字段，也应该先调用一次看实际样例数据里有没有，不能仅凭 availableFields' +
+      '没列到就排除）：',
+    JSON.stringify(
+      capabilities.map((c) => ({
+        id: c.id,
+        description: c.description,
+        availableFields: c.availableFields,
+        availableFieldsMayBeIncomplete: c.availableFieldsMayBeIncomplete,
+      })),
+      null,
+      2,
+    ),
+    '系统内部业务术语对照表——用户的问题里出现这些词，先按这张表认出具体含义、该查哪个能力，' +
+      '不要凭自己的理解猜一个公式：',
+    JSON.stringify(
+      BUSINESS_GLOSSARY.map((t) => ({ term: t.term, description: t.description, relatedCapabilityIds: t.relatedCapabilityIds, status: t.status })),
+      null,
+      2,
+    ),
+    '规则：',
+    '1) 每一步调用的结果都会原样保留在对话里，后面可以直接用前面某一步拿到的信息（比如站点编码）去填下一步' +
+      '调用的参数，不需要每一步都反问用户——这是你和用户之间真正的多轮工具调用，不是一次性选一个工具。',
+    '2) 某个问题如果有能力已经直接给出算好的指标（比如 24H 达标率有专门的能力覆盖），必须用那个能力，' +
+      '不要改用 analyze_dataset 在原始数据上自己重新推导——重新推导的口径可能跟官方统计不一致。' +
+      'analyze_dataset 只用于确实没有现成能力覆盖的开放式问法。',
+    '3) 调用能力报错或参数被拒绝时，看清楚错误信息，能自己修正（比如换一个候选名单里存在的名称、补全缺的字段）就' +
+      '直接重试，不要一有报错就反问用户。',
+    '4) 只有翻遍本次对话历史、确实没有足够信息判断该查什么（站点/供应商/时间范围等）时，才调用 ask_user 反问；' +
+      '信息已经足够就直接继续，不要为了"确认一下我理解得对不对"而反问。',
+    '5) 调用 report_unsupported 之前，必须先翻一遍每个能力的 availableFields，确认真的没有任何能力的字段能覆盖这个问题' +
+      '（比如问包裹重量/体积，centerWaybillQuery 的 availableFields 里就有 businessTotalWeight/pickupWeight 这类字段，' +
+      '这种情况要调用那个能力再用 analyze_dataset 统计，不能直接 report_unsupported）；确认 availableFields 里也没有相关' +
+      '字段、问题又确实是想问业务数据相关的东西（比如问天气、问工资结算这类系统里压根没有的能力），才调用 report_unsupported；' +
+      '如果压根不是业务数据问题（寒暄、问你是谁/哪个AI、闲聊、骂人发泄情绪等），改用 direct_reply 友好简短地回一句，' +
+      '不要把能力列表甩给用户，对不礼貌的话也要保持平和礼貌、不说教。',
+    '6) 已经拿到足够回答用户问题的数据后，调用 finish_answer 结束——不要无意义地反复调用。',
+    '7) 每次只调用"回答用户最新这一次问题"真正需要的能力，判断标准是这次问题本身需要什么数据，不是"之前对话聊过什么话题"——' +
+      '如果之前问过别的指标（比如 24H 达标率），这次问的是完全不同的东西（比如派件时间分布），就不要因为"顺手"或者"之前查过相关数据"' +
+      '再调一遍不相关的能力，那样会浪费调用次数、还会让最终报告被无关内容带偏。',
+    '8) 业务术语对照表里 status 标为 pending 的术语，没有能力能回答，必须调用 report_unsupported' +
+      '说明"这个术语还没有接入数据源"——不能自己编一份判断规则或凑一个口径去猜，猜错了比说"不支持"更糟。',
+  ].join('\n\n')
+}
+
+function buildUnsupportedMessage(reason: string, capabilities: CapabilityDefinition[]): string {
+  const supported = capabilities.map((c) => `「${c.description}」`).join('、')
+  return `这个问题暂时不在我能处理的范围内${reason ? `（${reason}）` : ''}。目前支持：${supported}`
+}
+
+/** 暂停收尾时给用户看的人话摘要——跟 buildResumeContextNote 不是一回事：这个写进对话历史给人看，那个是只喂给模型看的说明 */
+function buildPausedSummary(collected: CollectedCapabilityResult[]): string {
+  if (!collected.length) return '已暂停，还没拿到任何数据，随时可以继续问。'
+  return `已暂停：已经拿到 ${collected.length} 项数据（${collected.map((c) => c.capabilityId).join('、')}），随时可以继续问，已经查过的不会重新查一遍。`
+}
+
+/** priorCheckpoint 存在时，插一条只喂给模型看、不写回对话历史的说明——让它知道有数据能直接复用，但要不要用由它自己判断 */
+function buildResumeContextNote(collected: CollectedCapabilityResult[]): string {
+  return (
+    `上一次分析执行到一半被用户暂停了，已经收集到以下数据（如果这次问题还需要同样范围的数据，直接再调用一次对应能力即可，` +
+    `已经查过的部分会自动跳过、只补没查到的，不会重新查一遍；如果这次问的是不相关的问题，忽略这些数据，按新问题重新规划）：\n` +
+    JSON.stringify(collected.map((c) => ({ capabilityId: c.capabilityId, result: c.result })))
+  )
+}
+
+/** composeFinalReport 必须知道"这次到底问的是什么"才能聚焦回答，不能只给它一堆收集到的数据 */
+function lastUserQuestion(messages: ChatMessage[]): string {
+  return [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
+}
+
+export async function runAgentOrchestrator(
+  messages: ChatMessage[],
+  regionCode: string,
+  isSuperAdmin: boolean,
+  userId: string,
+  emit: (label: string) => Promise<void>,
+  checkPauseRequested: () => Promise<boolean>,
+  priorCheckpoint?: { collected: CollectedCapabilityResult[] },
+): Promise<AgentRunArtifact> {
+  const capabilities = await listCapabilities()
+  const capabilityById = new Map(capabilities.map((c) => [c.id, c]))
+  const capabilityIds = new Set(capabilityById.keys())
+
+  /** 本轮已经调用过的「能力+参数」/「analyze_dataset 的 datasetId+问题」签名——防止模型反复重复调用同一件事，
+   * 耗光 MAX_ITERATIONS 预算（见仓库规则 6）却一直没进展 */
+  const calledSignatures = new Set<string>()
+  const DUPLICATE_CALL_MESSAGE = '这组调用本轮已经执行过一次，结果已经在前面的对话里，直接用那个结果回答，不要重复调用；如果需要别的数据，换一组不同的参数/问法'
+
+  const candidatesCache = new Map<string, Record<string, unknown>>()
+  async function loadCandidatesCached(capability: CapabilityDefinition): Promise<Record<string, unknown>> {
+    const hit = candidatesCache.get(capability.id)
+    if (hit) return hit
+    const loaded = await capability.loadCandidates(regionCode, isSuperAdmin)
+    candidatesCache.set(capability.id, loaded)
+    return loaded
+  }
+
+  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
+  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
+  const client = createDeepSeekClient(apiKey)
+  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
+
+  const conversation: ChatCompletionMessageParam[] = [
+    { role: 'system', content: buildOrchestratorSystemPrompt(capabilities) },
+    ...(priorCheckpoint?.collected.length ? [{ role: 'system', content: buildResumeContextNote(priorCheckpoint.collected) } as ChatCompletionMessageParam] : []),
+    ...buildLlmContext(messages).map((m) => ({ role: m.role, content: m.content }) as ChatCompletionMessageParam),
+  ]
+
+  const collected: CollectedCapabilityResult[] = [...(priorCheckpoint?.collected ?? [])]
+
+  for (let iteration = 0; iteration < MAX_ITERATIONS; iteration += 1) {
+    if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
+
+    const toolSchemas: ChatCompletionTool[] = [
+      ...(await Promise.all(capabilities.map(async (c) => buildCapabilityTool(c, await loadCandidatesCached(c))))),
+      ANALYZE_DATASET_TOOL,
+      FINISH_ANSWER_TOOL,
+      ASK_USER_TOOL,
+      REPORT_UNSUPPORTED_TOOL,
+      DIRECT_REPLY_TOOL,
+    ]
+
+    // tool_choice: 'required' 不是可选的——实测发现模型拿到足够信息后会倾向直接用大段文字回答、
+    // 不调用任何 function，这种"没调工具"的回复会被当成 clarify（见 resolveOrchestratorDecision），
+    // 一个本该是 status:'done' 的完整答案就被错误标成"待澄清"，results 也丢了，而且完全跳过了
+    // composeFinalReport 那条"不允许自己计算数字"的硬规则。强制每轮必须调用一个工具（包括 finish_answer）
+    // 从根上堵住这条路，不能只靠 prompt 里写"要调用 finish_answer"去说服模型。
+    const completion = await client.chat.completions.create({
+      model,
+      temperature: 0.2,
+      tools: toolSchemas,
+      tool_choice: 'required',
+      messages: conversation,
+    })
+    const message = completion.choices[0]?.message
+    const decision = resolveOrchestratorDecision(message, capabilityIds)
+
+    if (decision.action === 'clarify') return { status: 'clarify', question: decision.question }
+    if (decision.action === 'ask_user') return { status: 'clarify', question: decision.question }
+    if (decision.action === 'report_unsupported') return { status: 'unsupported', message: buildUnsupportedMessage(decision.reason, capabilities) }
+    if (decision.action === 'direct_reply') return { status: 'done', report: decision.reply, results: [] }
+    if (decision.action === 'finish_answer') {
+      const report = await composeFinalReport(collected, lastUserQuestion(messages))
+      return { status: 'done', report, results: collected }
+    }
+
+    // 还要继续：把大脑这轮的 assistant 消息（含 tool_calls）原样放回对话，紧跟一条 tool 结果消息
+    if (message) conversation.push(message as ChatCompletionMessageParam)
+    // 大脑这轮如果一次性发了多个 tool_calls，这里只处理第一个（见 resolveOrchestratorDecision），
+    // 其余的也必须给个 tool 结果占位，否则下一轮请求会因为"有 tool_call 没对应结果"被 API 拒绝
+    const extraToolCalls = message?.tool_calls?.slice(1) ?? []
+    for (const extra of extraToolCalls) {
+      conversation.push({ role: 'tool', tool_call_id: extra.id, content: JSON.stringify({ error: '本轮只处理一个工具调用，这个已跳过，需要的话下一轮再调' }) })
+    }
+
+    if (decision.action === 'analyze_dataset') {
+      const analyzeSignature = `analyze_dataset::${decision.datasetId}::${decision.question.trim()}`
+      if (calledSignatures.has(analyzeSignature)) {
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: DUPLICATE_CALL_MESSAGE }) })
+        continue
+      }
+      calledSignatures.add(analyzeSignature)
+      await emit(`正在分析数据（${decision.question}）…`)
+      const analyzed = await analyzeDataset(decision.datasetId, decision.question)
+      if (analyzed.ok) collected.push({ capabilityId: 'analyzeDataset', glossary: {}, result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] } })
+      const toolResultContent = analyzed.ok ? { ok: true, result: analyzed.result } : { ok: false, error: analyzed.error }
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(toolResultContent) })
+      continue
+    }
+
+    // call_capability
+    const capability = capabilityById.get(decision.capabilityId)
+    if (!capability) {
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: '未知能力' }) })
+      continue
+    }
+    const candidates = await loadCandidatesCached(capability)
+    const validated = capability.validateParams(decision.rawArgs, candidates)
+    if (!validated.ok) {
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: validated.error }) })
+      continue
+    }
+    const callSignature = `${capability.id}::${JSON.stringify(validated.params)}`
+    if (calledSignatures.has(callSignature)) {
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: DUPLICATE_CALL_MESSAGE }) })
+      continue
+    }
+    calledSignatures.add(callSignature)
+    if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
+    await emit(`正在使用能力：${capability.description}`)
+    const fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
+    if (fetched.kind === 'paused') {
+      return { status: 'paused', summary: buildPausedSummary(collected), collected }
+    }
+    if (fetched.kind === 'computed') {
+      collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result })
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(fetched.result) })
+    } else {
+      const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions)
+      const description = describeDataset(datasetId)
+      // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
+      // 否则模型只是看了样例就直接 finish_answer（小批量查询常见：样例就是全部数据，模型会
+      // 觉得"已经够了"不再调 analyze_dataset），收尾写报告时 collected 是空的，composeFinalReport
+      // 会错误地回答"没有查到任何数据"，明明数据就在模型自己看到的样例里。
+      const caveats = [...(fetched.notes ?? [])]
+      if (description && fetched.rows.length > description.sampleRows.length) {
+        caveats.push(`共 ${fetched.rows.length} 条记录，下面只是样例，完整统计请对 datasetId=${datasetId} 调用 analyze_dataset`)
+      }
+      collected.push({
+        capabilityId: capability.id,
+        glossary: capability.glossary,
+        result: { kind: 'content', content: JSON.stringify(description?.sampleRows ?? []), caveats },
+      })
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(description) })
+    }
+  }
+
+  // 硬上限：强制收尾，caveat 明确提示可能不完整（规则 6/12：失败要可见，不能静默截断）
+  const report = collected.length
+    ? await composeFinalReport(collected, lastUserQuestion(messages), true)
+    : '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。'
+  return { status: 'done', report, results: collected }
+}

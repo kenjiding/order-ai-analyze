@@ -186,6 +186,24 @@ export async function failJob(jobId: string, errorMessage: string): Promise<Job 
   return updated ?? null
 }
 
+/** 请求暂停一个正在跑的 job——只是打个标，运行中的 handler 自己轮询检查、找安全点优雅收尾（见 isJobPauseRequested） */
+export async function requestJobPause(jobId: string): Promise<Job | null> {
+  const db = getDb()
+  const [updated] = await db
+    .update(jobs)
+    .set({ pauseRequestedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(jobs.id, jobId), eq(jobs.status, 'running')))
+    .returning()
+  return updated ?? null
+}
+
+/** handler 在安全检查点调用：这个 job 有没有被请求暂停。单行按主键查，开销可忽略 */
+export async function isJobPauseRequested(jobId: string): Promise<boolean> {
+  const db = getDb()
+  const [row] = await db.select({ pauseRequestedAt: jobs.pauseRequestedAt }).from(jobs).where(eq(jobs.id, jobId)).limit(1)
+  return row?.pauseRequestedAt != null
+}
+
 export async function cancelJob(jobId: string): Promise<Job | null> {
   const db = getDb()
   const now = new Date()

@@ -79,6 +79,8 @@ export const jobs = pgTable(
     maxAttempts: integer('max_attempts').notNull().default(3),
     lockedBy: varchar('locked_by', { length: 128 }),
     lockedAt: timestamp('locked_at', { withTimezone: true }),
+    /** 协作式暂停标志：运行中的 job 自己轮询检查，不是真的中断执行（worker 是独立进程，没法从外部直接打断） */
+    pauseRequestedAt: timestamp('pause_requested_at', { withTimezone: true }),
     startedAt: timestamp('started_at', { withTimezone: true }),
     finishedAt: timestamp('finished_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -89,6 +91,20 @@ export const jobs = pgTable(
     index('jobs_status_created_at_idx').on(table.status, table.createdAt),
     index('jobs_region_created_at_idx').on(table.regionCode, table.createdAt),
   ],
+)
+
+/** AI 分析 agent 的对话历史：严格个人私有，不走 region 模型。messages 是真正喂给 LLM 的历史，每轮问答原子 append */
+export const aiAgentConversations = pgTable(
+  'ai_agent_conversations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    createdBy: uuid('created_by').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 255 }).notNull().default(''),
+    messages: jsonb('messages').notNull().default([]),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('ai_agent_conversations_created_by_updated_at_idx').on(table.createdBy, table.updatedAt)],
 )
 
 export const efficiencyAttendanceDailyRecords = pgTable(
@@ -690,6 +706,8 @@ export type Region = typeof regions.$inferSelect
 export type Permission = typeof permissions.$inferSelect
 export type Job = typeof jobs.$inferSelect
 export type NewJob = typeof jobs.$inferInsert
+export type AiAgentConversation = typeof aiAgentConversations.$inferSelect
+export type NewAiAgentConversation = typeof aiAgentConversations.$inferInsert
 export type EfficiencyAttendanceDailyRecord = typeof efficiencyAttendanceDailyRecords.$inferSelect
 export type NewEfficiencyAttendanceDailyRecord = typeof efficiencyAttendanceDailyRecords.$inferInsert
 export type OrderExceptionPostFilterConfig = typeof orderExceptionPostFilterConfigs.$inferSelect

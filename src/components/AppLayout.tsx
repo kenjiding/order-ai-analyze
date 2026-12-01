@@ -8,6 +8,7 @@ import { GlobalStationSelector } from './Layout/GlobalStationSelector'
 import { GlobalCountrySelector } from './Layout/GlobalCountrySelector'
 import { useGlobalStationBootstrap } from './Layout/useGlobalStationBootstrap'
 import { LocaleSwitcher } from './I18n/LocaleSwitcher'
+import { AiAnalysisChatWidget } from './AiAnalysisChat/AiAnalysisChatWidget'
 
 export default function AppLayout() {
   const { t } = useTranslation('menu')
@@ -64,6 +65,8 @@ export default function AppLayout() {
 
         <Outlet />
       </div>
+
+      <AiAnalysisChatWidget />
     </div>
   )
 }

@@ -182,6 +182,7 @@ async function postTrack(
   imileToken: string,
   body: Record<string, unknown>,
   label: string,
+  busyRetry?: { busyRetryMax?: number; busyRetryDelayMs?: number; busyRetryMaxDelayMs?: number },
 ) {
   const headers = buildForwardHeaders(normalizeImileToken(imileToken), body)
   return requestImileApi({
@@ -190,12 +191,16 @@ async function postTrack(
     headers,
     body,
     label,
+    busyRetryMax: busyRetry?.busyRetryMax,
+    busyRetryDelayMs: busyRetry?.busyRetryDelayMs,
+    busyRetryMaxDelayMs: busyRetry?.busyRetryMaxDelayMs,
   })
 }
 
 export async function queryImileTracks(
   imileToken: string,
   orderNos: string[],
+  options?: { busyRetryMax?: number; busyRetryDelayMs?: number; busyRetryMaxDelayMs?: number },
 ): Promise<TrackQuerySuccess | TrackQueryError> {
   const url = process.env.IMILE_TRACK_URL ?? DEFAULT_TRACK_URL
   const token = normalizeImileToken(imileToken)
@@ -236,6 +241,7 @@ export async function queryImileTracks(
         token,
         candidate.body,
         `轨迹查询（运单 ${searchValue}，${candidate.label}）`,
+        options,
       )
       if (res.ok) {
         const trackInfo = extractTrackInfo(res.json)

@@ -1,10 +1,11 @@
 import { i18n } from '../../i18n/index'
 import type { AttendancePayrollResult } from '../../payroll/attendancePayrollFromUpload'
-import type {
-  AttendanceEfficiencyResult,
-  ParsedAttendanceRow,
-  ScannerEfficiencyResult,
-  ScanAggregate,
+import {
+  scanVolumeFatigueFactor,
+  type AttendanceEfficiencyResult,
+  type ParsedAttendanceRow,
+  type ScannerEfficiencyResult,
+  type ScanAggregate,
 } from './aggregates'
 import type { ScanSettings } from './constants'
 import type { FrontDeskClockOutDayRow, FrontDeskDensityRow } from './frontDeskSaturation'
@@ -262,6 +263,7 @@ function buildScannerTotalRowsForDay(
   })
   const cainiaoShareTeam = totalScanCountAll > 0 ? totalCainiaoCountAll / totalScanCountAll : 0
   const difficultyTeam = 1 - (1 - CAINIAO_DIFFICULTY_RATIO) * cainiaoShareTeam
+  const teamAverageScanCount = byScanner.size > 0 ? totalScanCountAll / byScanner.size : 0
 
   return Array.from(byScanner.values())
     .map((item) => {
@@ -279,7 +281,10 @@ function buildScannerTotalRowsForDay(
       const difficultyI = 1 - (1 - CAINIAO_DIFFICULTY_RATIO) * cainiaoShare
       const rawFactor = difficultyTeam > 0 ? difficultyI / difficultyTeam : 1
       const cainiaoCorrectionFactor = Math.max(0.80, Math.min(1.20, rawFactor))
-      const cainiaoAdjustedEfficiency = adjustedEfficiency * cainiaoCorrectionFactor
+      const cainiaoAdjustedEfficiency =
+        adjustedEfficiency *
+        cainiaoCorrectionFactor *
+        scanVolumeFatigueFactor(item.scanCount, teamAverageScanCount)
 
       return {
         scanner: item.scanner,

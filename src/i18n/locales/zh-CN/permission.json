@@ -10,6 +10,7 @@
   "menu:address-verify": "收件地址校验",
   "menu:new-merchant-monitor": "新商家数据监控",
   "menu:problem-package-audit": "AI问题件审核",
+  "menu:ai-analysis": "AI数据分析",
   "menu:vendor-analysis": "供应商数据分析",
   "menu:vendor-region-map": "供应商区域地图",
   "menu:exit-alarm": "滞留数据告警",

@@ -1,0 +1,70 @@
+import { createDeepSeekClient } from '../openaiClient'
+import { runGeneratedReducer } from './codeSandbox'
+
+/** 1 分钟——数据量大、逻辑复杂时 3s 容易误杀正常计算，放宽到 1 分钟，仍然是个硬上限不会无限挂着 */
+const SANDBOX_TIMEOUT_MS = 60_000
+/** 1 次首发 + 最多 2 次带报错重写，不是无限重试 */
+const MAX_ATTEMPTS = 3
+
+function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows: Record<string, string>[]): string {
+  return [
+    '你是一个数据处理代码生成器。用户会问一个关于一批运单记录的问题，你需要写一段 JavaScript 代码算出回答这个问题所需的结果。',
+    '可用字段及含义：',
+    JSON.stringify(fieldDescriptions, null, 2),
+    '数据样例（只是示例，不代表全部数据，实际数据条数可能更多）：',
+    JSON.stringify(sampleRows.slice(0, 3), null, 2),
+    '要求：',
+    '1. 只输出一个函数：function analyze(rows) { ... return 结果 }，不要输出任何解释文字，不要用 ```包裹。',
+    '2. rows 是运单记录数组，结构跟上面的样例一致，所有字段值都是字符串，数值/日期需要自己转换，缺失值是空字符串。',
+    '3. 返回值必须是体积很小的 JSON（只放回答这个问题需要的聚合/明细结果），不要把 rows 原样整个返回。',
+    '4. 不能使用 require、import、fetch、网络请求、文件系统，只能做纯粹的数组/字符串/数学运算。',
+    '5. 时间字符串格式是 "YYYY-MM-DD HH:mm:ss"，比较时间直接用 new Date(str.replace(" ", "T")).getTime()。',
+    '6. 字段说明里如果同一个时间点有 xxx 和 xxxLocal 两个字段（比如 deliveryTime/deliveryTimeLocal）：' +
+      '算两个时间点之间的时间差（比如判断是否超过24小时）用不带 Local 的原始字段即可；' +
+      '只要问题涉及"几点前/几点后/上午/下午"这类按当地时钟时间判断的，必须用带 Local 的字段去比较' +
+      '时钟数字，不要用不带 Local 的原始字段——那是墨尔本时间，各州有时差，直接比较时钟数字会算错。',
+  ].join('\n\n')
+}
+
+function extractCode(raw: string): string {
+  const fenced = raw.match(/```(?:javascript|js)?\n?([\s\S]*?)```/)
+  return (fenced ? fenced[1] : raw).trim()
+}
+
+export type CodeGenReducerResult = { ok: true; result: unknown } | { ok: false; error: string }
+
+/**
+ * 核心思路：不把整批 rows 丢给 LLM 消耗 token，只给字段说明+小样例让它写一段处理代码，
+ * 代码在本地 vm 沙箱里跑在全量 rows 上，产出一个小结果再喂给写报告的 LLM——
+ * 这样"加总/判断"这类非语言计算永远是代码在做，不是模型心算。
+ */
+export async function runCodeGenReducer(
+  question: string,
+  rows: Record<string, string>[],
+  fieldDescriptions: Record<string, string>,
+): Promise<CodeGenReducerResult> {
+  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
+  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
+  const client = createDeepSeekClient(apiKey)
+  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
+
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: buildSystemPrompt(fieldDescriptions, rows) },
+    { role: 'user', content: question },
+  ]
+
+  let lastError = ''
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    if (lastError) {
+      messages.push({ role: 'user', content: `上一次生成的代码运行报错：${lastError}\n请修正后重新只输出 analyze 函数。` })
+    }
+    const completion = await client.chat.completions.create({ model, temperature: 0.2, messages })
+    const code = extractCode(completion.choices[0]?.message.content ?? '')
+    messages.push({ role: 'assistant', content: code })
+
+    const run = runGeneratedReducer(code, rows, SANDBOX_TIMEOUT_MS)
+    if (run.ok) return { ok: true, result: run.result }
+    lastError = run.error
+  }
+  return { ok: false, error: lastError }
+}

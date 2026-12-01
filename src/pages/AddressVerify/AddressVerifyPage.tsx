@@ -21,6 +21,14 @@ const AddressVerifyMapView = lazy(() =>
 )
 
 const MAX_ORDERS = 500
+// ponytail: iMile 一次分析超过大约二十单就会限流（十几单正常）。按 10 单串行，批间停顿。
+// 配额放开后只调大 ANALYZE_BATCH_SIZE。
+const ANALYZE_BATCH_SIZE = 10
+const ANALYZE_BATCH_GAP_MS = 500
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 type AddressVerifySourceMode = 'manual' | 'route'
 
@@ -63,6 +71,7 @@ export default function AddressVerifyPage() {
   const [problemOrderNo, setProblemOrderNo] = useState('')
   const [raw, setRaw] = useState('')
   const [loading, setLoading] = useState(false)
+  const [analyzeProgress, setAnalyzeProgress] = useState<{ done: number; total: number } | null>(null)
   const [error, setError] = useState('')
   const [auPostSearchWarning, setAuPostSearchWarning] = useState('')
   const [rows, setRows] = useState<AddressVerifyRow[]>([])
@@ -181,33 +190,70 @@ export default function AddressVerifyPage() {
     setLoading(true)
     setError('')
     setAuPostSearchWarning('')
+    setRows([])
+    setSelectedOrderNos([])
+    setAnalyzeProgress({ done: 0, total: effectiveOrderNos.length })
+    const collected: AddressVerifyRow[] = []
+    const warnings: string[] = []
     try {
-      const res = await backendFetch('/api/address-verify/check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderNos: effectiveOrderNos, imileToken: token }),
-      })
-      const json = (await res.json()) as {
-        ok?: boolean
-        rows?: AddressVerifyRow[]
-        error?: string
-        auPostSearchError?: string
+      for (let offset = 0; offset < effectiveOrderNos.length; offset += ANALYZE_BATCH_SIZE) {
+        if (offset > 0) await sleep(ANALYZE_BATCH_GAP_MS)
+        const batch = effectiveOrderNos.slice(offset, offset + ANALYZE_BATCH_SIZE)
+        const res = await backendFetch('/api/address-verify/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderNos: batch, imileToken: token }),
+        })
+        const json = (await res.json()) as {
+          ok?: boolean
+          rows?: AddressVerifyRow[]
+          error?: string
+          auPostSearchError?: string
+        }
+        if (!res.ok || json.ok !== true) {
+          const message = json.error || t('requestFailed')
+          setRows(collected)
+          setError(
+            collected.length
+              ? t('analyzeBatchFailed', {
+                  done: collected.length,
+                  total: effectiveOrderNos.length,
+                  error: message,
+                })
+              : message,
+          )
+          return
+        }
+        collected.push(...(json.rows ?? []))
+        if (json.auPostSearchError && !warnings.includes(json.auPostSearchError)) {
+          warnings.push(json.auPostSearchError)
+        }
+        setRows([...collected])
+        setAnalyzeProgress({ done: collected.length, total: effectiveOrderNos.length })
       }
-      if (!res.ok || json.ok !== true) {
-        setError(json.error || t('requestFailed'))
-        setRows([])
-        return
-      }
-      setRows(json.rows ?? [])
-      setSelectedOrderNos([])
-      setAuPostSearchWarning(json.auPostSearchError || '')
+      setAuPostSearchWarning(warnings.join('；'))
     } catch {
-      setError(t('backendUnreachable'))
-      setRows([])
-      setSelectedOrderNos([])
+      setRows(collected)
+      const message = t('backendUnreachable')
+      setError(
+        collected.length
+          ? t('analyzeBatchFailed', {
+              done: collected.length,
+              total: effectiveOrderNos.length,
+              error: message,
+            })
+          : message,
+      )
     } finally {
       setLoading(false)
+      setAnalyzeProgress(null)
     }
+  }
+
+  const analyzeButtonLabel = (idleKey: 'start' | 'startAnalyze', busyKey: 'checking' | 'analyzing') => {
+    if (!loading) return t(idleKey)
+    if (!analyzeProgress || analyzeProgress.total <= ANALYZE_BATCH_SIZE) return t(busyKey)
+    return t('analyzingProgress', analyzeProgress)
   }
 
   const handleExport = async () => {
@@ -401,7 +447,7 @@ export default function AddressVerifyPage() {
                   loading={loading}
                   onClick={() => void handleCheck()}
                 >
-                  {loading ? t('analyzing') : t('startAnalyze')}
+                  {analyzeButtonLabel('startAnalyze', 'analyzing')}
                 </Button>
                 <span className="text-xs text-slate-400">
                   {t('routeCodeMatchedCount', {
@@ -425,7 +471,7 @@ export default function AddressVerifyPage() {
               loading={loading}
               onClick={() => void handleCheck()}
             >
-              {loading ? t('checking') : t('start')}
+              {analyzeButtonLabel('start', 'checking')}
             </Button>
           </div>
         ) : null}
@@ -461,7 +507,7 @@ export default function AddressVerifyPage() {
           rowKey="orderNo"
           columns={columns}
           dataSource={rows}
-          loading={loading}
+          loading={loading && rows.length === 0}
           rowSelection={{
             selectedRowKeys: selectedOrderNos,
             onChange: (keys) => setSelectedOrderNos(keys as string[]),

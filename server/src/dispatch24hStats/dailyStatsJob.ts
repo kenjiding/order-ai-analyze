@@ -158,7 +158,7 @@ export type StationTarget = {
 type SupplierPushConfigRow = Awaited<ReturnType<typeof listSupplierPushConfigs>>[number]
 
 /** 站点勾选的供应商配置（只要求有 vendorCode：统计不推送，不需要 webhook/chatId） */
-function pickStationSupplierConfigs(
+export function pickStationSupplierConfigs(
   pushConfigIds: unknown,
   supplierConfigs: SupplierPushConfigRow[],
 ): SupplierPushConfigRow[] {
