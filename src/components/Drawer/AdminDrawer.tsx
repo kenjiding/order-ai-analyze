@@ -9,6 +9,8 @@ export type AdminDrawerProps = Omit<DrawerProps, 'closable' | 'title' | 'onClose
   eyebrow?: ReactNode
   subtitle?: ReactNode
   closeAriaLabel?: string
+  /** 紧贴关闭按钮左侧的头部操作区（如清空/更多按钮），与关闭按钮对齐 */
+  headerExtra?: ReactNode
 }
 
 const defaultHeaderStyle: CSSProperties = {
@@ -23,6 +25,7 @@ export function AdminDrawer({
   eyebrow,
   subtitle,
   closeAriaLabel,
+  headerExtra,
   className,
   styles,
   ...rest
@@ -59,7 +62,10 @@ export function AdminDrawer({
             </div>
             {subtitle ? <p className="mt-1 text-sm font-normal leading-relaxed text-slate-500">{subtitle}</p> : null}
           </div>
-          <DrawerCloseButton onClick={onClose} aria-label={closeAriaLabel} className="mt-0.5" />
+          <div className="mt-0.5 flex shrink-0 items-center gap-2">
+            {headerExtra}
+            <DrawerCloseButton onClick={onClose} aria-label={closeAriaLabel} />
+          </div>
         </div>
       }
       styles={mergedStyles}

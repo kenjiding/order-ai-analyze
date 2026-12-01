@@ -70,9 +70,13 @@ export type AnalyzeDatasetResult =
   | { ok: false; error: string }
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
-export async function analyzeDataset(datasetId: string, question: string): Promise<AnalyzeDatasetResult> {
+export async function analyzeDataset(
+  datasetId: string,
+  question: string,
+  emit?: (label: string) => Promise<void>,
+): Promise<AnalyzeDatasetResult> {
   const entry = getDataset(datasetId)
   if (!entry) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
-  const generated: CodeGenReducerResult = await runCodeGenReducer(question, entry.rows, entry.fieldDescriptions)
+  const generated: CodeGenReducerResult = await runCodeGenReducer(question, entry.rows, entry.fieldDescriptions, emit)
   return generated.ok ? { ok: true, result: generated.result } : { ok: false, error: generated.error }
 }

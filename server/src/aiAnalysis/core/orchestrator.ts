@@ -7,7 +7,12 @@ import type { ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY } from './businessGlossary'
 import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
 import { buildCapabilityTool } from './schemaBuilder'
-import type { CapabilityDefinition, CollectedCapabilityResult } from './capability'
+import { createShortTermCache } from './shortTermCache'
+import type { CapabilityDefinition, CapabilityResult, CollectedCapabilityResult } from './capability'
+
+/** 能力调用结果的粗粒度兜底缓存：参数完全一样才命中——跟某个能力自己内部更细粒度的缓存（比如
+ * centerWaybillQuery 按单个运单号缓存，能处理参数有重叠但不完全一样的情况）不是一回事，两者互补 */
+const capabilityResultCache = createShortTermCache<CapabilityResult>()
 
 /** 一次问答最多调用这么多次能力/analyzeDataset——硬上限，防止死循环/token 爆（仓库规则 6） */
 const MAX_ITERATIONS = 6
@@ -220,6 +225,15 @@ function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): st
       '再调一遍不相关的能力，那样会浪费调用次数、还会让最终报告被无关内容带偏。',
     '8) 业务术语对照表里 status 标为 pending 的术语，没有能力能回答，必须调用 report_unsupported' +
       '说明"这个术语还没有接入数据源"——不能自己编一份判断规则或凑一个口径去猜，猜错了比说"不支持"更糟。',
+    '9) stationCode 这个参数在不同能力里的含义不一样：dispatch24h 的站点候选名单是真实的业务边界（只收录已经接入' +
+      '"出仓派签结算"配置的站点子集，没接入就是真的没有24H官方数据，必须在它给的候选名单里选）；centerWaybillQuery/' +
+      'stagnantWaybill/longTailOrders 的 stationCode 不是枚举出来的候选名单，而是自由字符串——站点是否真实存在、' +
+      '对应什么编码，要用 stationQuery 能力现查一遍动态核对（它查的是当前账号 token 下的全量责任站点），查到匹配就' +
+      '直接把这个编码传给要用的能力，不需要也不会再对一份候选名单校验一次。不要拿 dispatch24h 的候选名单去判断' +
+      '"这个站点查不了"——没接入24H结算配置的站点，centerWaybillQuery/stagnantWaybill/longTailOrders 仍然可能查得到。',
+    '10) 用 centerWaybillQuery 按时间范围查（没给具体运单号）时，必须先用 stationQuery 核对出站点编码再调用——' +
+      '这个能力底层的到件扫描查询接口是按单个站点查的，站点传错或不传，接口不会报错，而是悄悄返回另一个站点的数据，' +
+      '绝对不能在不确定站点编码的情况下先猜一个值就调用。',
   ].join('\n\n')
 }
 
@@ -341,7 +355,7 @@ export async function runAgentOrchestrator(
       }
       calledSignatures.add(analyzeSignature)
       await emit(`正在分析数据（${decision.question}）…`)
-      const analyzed = await analyzeDataset(decision.datasetId, decision.question)
+      const analyzed = await analyzeDataset(decision.datasetId, decision.question, emit)
       if (analyzed.ok) collected.push({ capabilityId: 'analyzeDataset', glossary: {}, result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] } })
       const toolResultContent = analyzed.ok ? { ok: true, result: analyzed.result } : { ok: false, error: analyzed.error }
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(toolResultContent) })
@@ -367,8 +381,19 @@ export async function runAgentOrchestrator(
     }
     calledSignatures.add(callSignature)
     if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
-    await emit(`正在使用能力：${capability.description}`)
-    const fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
+
+    // 同一用户短时间内问到过一模一样的「能力+参数」，直接复用结果，不用重新打一遍下游接口
+    const cacheKey = `${userId}::${callSignature}`
+    const cachedFetch = capabilityResultCache.get(cacheKey)
+    let fetched: CapabilityResult
+    if (cachedFetch) {
+      await emit(`命中缓存，直接复用"${capability.description}"的结果…`)
+      fetched = cachedFetch
+    } else {
+      await emit(`正在使用能力：${capability.description}`)
+      fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
+      if (fetched.kind !== 'paused') capabilityResultCache.set(cacheKey, fetched)
+    }
     if (fetched.kind === 'paused') {
       return { status: 'paused', summary: buildPausedSummary(collected), collected }
     }

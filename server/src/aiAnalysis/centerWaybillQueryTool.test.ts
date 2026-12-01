@@ -12,23 +12,33 @@ import {
   validateCenterWaybillQueryParams,
 } from './centerWaybillQueryTool'
 
-test('validateCenterWaybillQueryParams: 给了运单号 → ok/waybillNos', () => {
+test('validateCenterWaybillQueryParams: 给了运单号 → ok/waybillNos，不要求 stationCode', () => {
   const result = validateCenterWaybillQueryParams({ waybillNos: ['WB001', 'WB002'] })
   assert.deepEqual(result, { ok: true, params: { mode: 'waybillNos', waybillNos: ['WB001', 'WB002'] } })
 })
 
-test('validateCenterWaybillQueryParams: 空数组视为缺信息，继续看时间范围', () => {
-  const result = validateCenterWaybillQueryParams({ waybillNos: [], startDate: '2024-06-01', endDate: '2024-06-07' })
-  assert.deepEqual(result, { ok: true, params: { mode: 'dateRange', startDate: '2024-06-01', endDate: '2024-06-07' } })
+test('validateCenterWaybillQueryParams: 空数组视为缺信息，继续看时间范围；dateRange 必须带 stationCode', () => {
+  const result = validateCenterWaybillQueryParams({ waybillNos: [], startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'S1' })
+  assert.deepEqual(result, { ok: true, params: { mode: 'dateRange', startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'S1' } })
 })
 
-test('validateCenterWaybillQueryParams: 没有运单号但有明确时间范围 → ok/dateRange', () => {
+test('validateCenterWaybillQueryParams: 没有运单号但有明确时间范围+站点 → ok/dateRange', () => {
+  const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'S1' })
+  assert.deepEqual(result, { ok: true, params: { mode: 'dateRange', startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'S1' } })
+})
+
+test('validateCenterWaybillQueryParams: dateRange 缺 stationCode → ok:false（到件扫描按单个站点查，不能不给站点）', () => {
   const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01', endDate: '2024-06-07' })
-  assert.deepEqual(result, { ok: true, params: { mode: 'dateRange', startDate: '2024-06-01', endDate: '2024-06-07' } })
+  assert.equal(result.ok, false)
+})
+
+test('validateCenterWaybillQueryParams: stationCode 不枚举候选名单——任意非空字符串都放行，真实存在性交给 stationQuery 动态核对', () => {
+  const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'Newcastle-2' })
+  assert.equal(result.ok, true)
 })
 
 test('validateCenterWaybillQueryParams: dateRange 缺 endDate 视为缺信息', () => {
-  const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01' })
+  const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01', stationCode: 'S1' })
   assert.equal(result.ok, false)
 })
 
@@ -60,10 +70,10 @@ test('缓存：TTL 内命中', () => {
   assert.deepEqual(getCachedWaybillRow('u1', '6111826925782', 1_000 + 60_000), row)
 })
 
-test('缓存：超过 10 分钟 TTL 视为未命中', () => {
+test('缓存：超过 30 分钟没再被读到才视为未命中（shortTermCache.ts 默认 TTL，滑动续命，期间没读过等价于固定从写入算起）', () => {
   const row = { waybillNo: '6111826074415', dispatch24hMet: 'N' as const }
   setCachedWaybillRow('u1', '6111826074415', row, 1_000)
-  assert.equal(getCachedWaybillRow('u1', '6111826074415', 1_000 + 10 * 60_000 + 1), undefined)
+  assert.equal(getCachedWaybillRow('u1', '6111826074415', 1_000 + 30 * 60_000 + 1), undefined)
 })
 
 test('缓存：按 userId 隔离，不同用户不互相命中', () => {

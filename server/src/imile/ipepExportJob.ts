@@ -141,6 +141,13 @@ export type ExportJobPollOptions = {
   onProgress?: (status: { outCount: number; totalCount: number; attempt: number }) => void | Promise<void>
   /** 协作式中止钩子，每个 tick 检查一次——命中就提前结束轮询（见 POLL_ABORTED_STATUS，不是真的失败） */
   shouldAbort?: () => boolean | Promise<boolean>
+  /**
+   * 建任务/轮询/下载整条链路统一的人话进度：fetchImileExportRows/fetchImileExportColumnValues 会在
+   * 创建、轮询（已经拼好"已导出 X/Y"文案）、下载三个阶段各调用一次，调用方不用自己在每一步之间手动插播报——
+   * 这样任何新接口只要走这套编排函数，就自动有进度展示，不用每个调用方各自拼一遍文案。
+   * pollImileExportJob 单独调用（不经过那两个编排函数）时也会在轮询阶段调用它。
+   */
+  onStep?: (label: string) => void | Promise<void>
 }
 
 /** shouldAbort 命中时 pollImileExportJob 返回的 status——复用 ImileExportJobError 的形状，不单独开一个类型分支，
@@ -175,6 +182,7 @@ export async function pollImileExportJob(
     if (status.done) return { ok: true, outFilePath: status.outFilePath }
 
     await options?.onProgress?.({ outCount: status.outCount, totalCount: status.totalCount, attempt })
+    await options?.onStep?.(`正在轮询（已导出 ${status.outCount}/${status.totalCount}）…`)
 
     if (status.outCount > lastOutCount) {
       lastOutCount = status.outCount
@@ -281,6 +289,7 @@ export async function fetchImileExportRows(
   pollOptions?: ExportJobPollOptions,
 ): Promise<{ ok: true; rows: Record<string, string>[] } | ImileExportJobError> {
   const token2 = normalizeImileToken(token)
+  await pollOptions?.onStep?.('正在创建导出任务…')
   const created = await createImileExportJob(token2, page, job)
   if (!created.ok) return created
 
@@ -292,6 +301,7 @@ export async function fetchImileExportRows(
   )
   if (!polled.ok) return polled
 
+  await pollOptions?.onStep?.('正在下载导出结果…')
   const fileUrl = await fetchImileExportFileUrl(token2, page, polled.outFilePath)
   if (!fileUrl.ok) return fileUrl
 
@@ -312,6 +322,7 @@ export async function fetchImileExportColumnValues(
   pollOptions?: ExportJobPollOptions,
 ): Promise<{ ok: true; values: string[] } | ImileExportJobError> {
   const token2 = normalizeImileToken(token)
+  await pollOptions?.onStep?.('正在创建导出任务…')
   const created = await createImileExportJob(token2, page, job)
   if (!created.ok) return created
 
@@ -323,6 +334,7 @@ export async function fetchImileExportColumnValues(
   )
   if (!polled.ok) return polled
 
+  await pollOptions?.onStep?.('正在下载导出结果…')
   const fileUrl = await fetchImileExportFileUrl(token2, page, polled.outFilePath)
   if (!fileUrl.ok) return fileUrl
 

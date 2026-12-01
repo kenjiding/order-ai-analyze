@@ -9,11 +9,13 @@ import { GlobalCountrySelector } from './Layout/GlobalCountrySelector'
 import { useGlobalStationBootstrap } from './Layout/useGlobalStationBootstrap'
 import { LocaleSwitcher } from './I18n/LocaleSwitcher'
 import { AiAnalysisChatWidget } from './AiAnalysisChat/AiAnalysisChatWidget'
+import { AiAnalysisHeaderButton } from './AiAnalysisChat/AiAnalysisHeaderButton'
 
 export default function AppLayout() {
   const { t } = useTranslation('menu')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [aiAnalysisOpen, setAiAnalysisOpen] = useState(false)
   // 国家选择器变化时立刻重拉责任站点列表（countries 与所选国家联动）
   useGlobalStationBootstrap()
 
@@ -58,6 +60,7 @@ export default function AppLayout() {
 
             <div className="flex shrink-0 items-center gap-2">
               <LocaleSwitcher toolbar className="md:hidden" />
+              <AiAnalysisHeaderButton onClick={() => setAiAnalysisOpen(true)} />
               <UserAccountMenu />
             </div>
           </div>
@@ -66,7 +69,7 @@ export default function AppLayout() {
         <Outlet />
       </div>
 
-      <AiAnalysisChatWidget />
+      <AiAnalysisChatWidget open={aiAnalysisOpen} onOpenChange={setAiAnalysisOpen} />
     </div>
   )
 }

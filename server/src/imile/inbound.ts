@@ -161,6 +161,8 @@ export async function queryImileInboundScansExport(input: {
   endTime: string
   /** 只查这些运单号的到件扫描记录（不传走原来的"按时间范围查全部"行为） */
   waybillNos?: string[]
+  /** 建任务/轮询/下载的人话进度透传给调用方——不传就是今天的静默行为，不影响定时任务等既有调用方 */
+  onStep?: (label: string) => void | Promise<void>
 }): Promise<{ ok: true; records: Record<string, string>[] } | InboundQueryError> {
   const token = normalizeImileToken(input.imileToken)
   const result = await fetchImileExportRows(
@@ -174,6 +176,7 @@ export async function queryImileInboundScansExport(input: {
       moduleId: INBOUND_EXPORT_MODULE_ID,
     },
     INBOUND_EXPORT_COLUMN_MAP,
+    { onStep: input.onStep },
   )
   if (!result.ok) {
     return { ok: false, status: result.status, message: `到件扫描导出${result.message}`, rawText: result.rawText }

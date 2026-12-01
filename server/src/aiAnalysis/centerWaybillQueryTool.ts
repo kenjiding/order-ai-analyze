@@ -18,14 +18,25 @@ import {
   WAYBILL_QUERY_BATCH_SIZE,
   wideSearchWindow,
 } from '../imile/centerWaybillQuery'
-import { createImileExportJob, downloadImileExportRows, fetchImileExportFileUrl, POLL_ABORTED_STATUS, pollImileExportJob } from '../imile/ipepExportJob'
-import { normalizeImileToken, sleep } from '../imile/shared'
+import { fetchImileExportRows, POLL_ABORTED_STATUS } from '../imile/ipepExportJob'
+import { normalizeImileToken, runWithImileHubcode, sleep } from '../imile/shared'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
+import { createShortTermCache } from './core/shortTermCache'
+
+/** 按时间范围查到件扫描记录拿运单号——同一用户短时间内问到同一个日期范围直接复用 */
+const inboundScanByDateRangeCache = createShortTermCache<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string> }>()
+/** 给一批运单号补入站时间——同一用户短时间内问到同一组运单号直接复用 */
+const inboundScanByWaybillNosCache = createShortTermCache<Map<string, string>>()
 
 export type CenterWaybillQueryParams =
-  | { mode: 'waybillNos'; waybillNos: string[] }
-  /** 用户没给具体运单号，只给了时间范围：fetch 会先查到件扫描记录拿原始运单号，再查详情 */
-  | { mode: 'dateRange'; startDate: string; endDate: string }
+  /** stationCode 可选：提供了能让 2D/3D 入站时间核对更准（到件扫描记录按单个站点查，查错站点会拿到空结果） */
+  | { mode: 'waybillNos'; waybillNos: string[]; stationCode?: string }
+  /**
+   * 用户没给具体运单号，只给了时间范围：fetch 会先查到件扫描记录拿原始运单号，再查详情。
+   * stationCode 必填——iMile 的到件扫描查询接口本身是按单个站点查的（hubcode 对不上会接口成功但结果是空的/
+   * 悄悄查到另一个站点的数据，不会报错），不给站点就没法知道该查哪个站点。
+   */
+  | { mode: 'dateRange'; startDate: string; endDate: string; stationCode: string }
 
 /** 纯函数：把到件扫描记录去重成运单号列表 */
 export function extractUniqueWaybillNosFromInboundRecords(records: Record<string, string>[]): string[] {
@@ -48,12 +59,21 @@ export function buildScanDateLookup(records: Record<string, string>[]): Map<stri
   return lookup
 }
 
-/** 没有具体运单号、只给了时间范围：先查到件扫描记录拿原始运单号+入站时间，再交给后面的中心运单查询取详情 */
+/** 没有具体运单号、只给了时间范围：先查到件扫描记录拿原始运单号+入站时间，再交给后面的中心运单查询取详情。
+ * 同一用户短时间内问同一个日期范围（哪怕是不同轮提问各自把"今天"换算出同一个绝对日期）直接复用，不重新查一遍。 */
 async function resolveFromDateRange(
-  params: { startDate: string; endDate: string },
+  params: { startDate: string; endDate: string; stationCode: string },
   userId: string,
   reportSubProgress?: (label: string) => Promise<void>,
 ): Promise<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string> }> {
+  // stationCode 必须在缓存键里——到件扫描记录是按单个站点查的，同一时间范围换个站点结果完全不同
+  const cacheKey = `${userId}::${params.stationCode}::${params.startDate}::${params.endDate}`
+  const cached = inboundScanByDateRangeCache.get(cacheKey)
+  if (cached) {
+    await reportSubProgress?.(`命中缓存，直接复用时间范围（${params.startDate} ~ ${params.endDate}）内的 ${cached.waybillNos.length} 个运单号，不重新查到件扫描记录`)
+    return cached
+  }
+
   await reportSubProgress?.(`没有具体运单号，正在按时间范围（${params.startDate} ~ ${params.endDate}）查到件扫描记录获取运单号…`)
   const token = await getGlobalImileToken(userId)
   if (!token) throw new Error('还没有配置 iMile token，请先在"系统设置"里配置好之后再试')
@@ -62,28 +82,35 @@ async function resolveFromDateRange(
     imileToken: normalizeImileToken(token),
     startTime: `${params.startDate} 00:00:00`,
     endTime: `${params.endDate} 23:59:59`,
+    onStep: reportSubProgress,
   })
   if (!inboundResult.ok) throw new Error(`到件扫描查询${inboundResult.message}`)
 
   const waybillNos = extractUniqueWaybillNosFromInboundRecords(inboundResult.records)
   await reportSubProgress?.(`拿到 ${waybillNos.length} 个运单号，开始查询运单详情…`)
-  return { waybillNos, scanDateByWaybillNo: buildScanDateLookup(inboundResult.records) }
+  const resolved = { waybillNos, scanDateByWaybillNo: buildScanDateLookup(inboundResult.records) }
+  inboundScanByDateRangeCache.set(cacheKey, resolved)
+  return resolved
 }
 
 /** 用户直接给了运单号：单独查一次这些号的到件扫描记录，只为了拿入站时间（2D/3D 要用），查不到就留空 */
 async function lookupScanDates(
   waybillNos: string[],
   normalizedToken: string,
+  userId: string,
   reportSubProgress?: (label: string) => Promise<void>,
 ): Promise<Map<string, string>> {
   if (!waybillNos.length) return new Map()
-  const { startTime, endTime } = wideSearchWindow()
-  const inboundResult = await queryImileInboundScansExport({ imileToken: normalizedToken, startTime, endTime, waybillNos })
-  if (!inboundResult.ok) {
-    await reportSubProgress?.(`查询入站时间失败（2D/3D 字段会缺失）：${inboundResult.message}`)
-    return new Map()
-  }
-  return buildScanDateLookup(inboundResult.records)
+  const cacheKey = `${userId}::${[...waybillNos].sort().join(',')}`
+  return inboundScanByWaybillNosCache.getOrFetch(cacheKey, async () => {
+    const { startTime, endTime } = wideSearchWindow()
+    const inboundResult = await queryImileInboundScansExport({ imileToken: normalizedToken, startTime, endTime, waybillNos, onStep: reportSubProgress })
+    if (!inboundResult.ok) {
+      await reportSubProgress?.(`查询入站时间失败（2D/3D 字段会缺失）：${inboundResult.message}`)
+      return new Map()
+    }
+    return buildScanDateLookup(inboundResult.records)
+  })
 }
 
 /** 表头 Chinese → 字段名反过来：字段名 → 中文含义，喂给核心层的通用数据集分析器当"这批数据有哪些字段"的说明 */
@@ -92,7 +119,11 @@ const FIELD_DESCRIPTIONS: Record<string, string> = {
   dispatch24hMet: '24H 派签：按「签收时间-派件时间<=24小时」简化口径算好的逐单结果：Y=达标，N=未达标，空=未知（缺签收或派件时间），不要自己用 deliveryTime/signDate 重新算一遍',
   dispatch48hMet: '2D：按「签收时间-入站时间(scanDate)<=48小时」算好的逐单结果——注意口径跟 24H 派签不一样，不是用派件时间，是用入站时间，不要自己重新算',
   dispatch72hMet: '3D：按「签收时间-入站时间(scanDate)<=72小时」算好的逐单结果，口径同 dispatch48hMet，窗口是 72 小时，不要自己重新算',
-  scanDate: '入站时间（到件扫描记录里的扫描时间），2D/3D 口径用这个字段而不是派件时间；查不到对应的到件扫描记录时为空，此时 dispatch48hMet/dispatch72hMet 也会是空',
+  dispatch96hMet: '4D：按「签收时间-入站时间(scanDate)<=96小时」算好的逐单结果，口径同 dispatch48hMet，窗口是 96 小时，不要自己重新算',
+  scanDate:
+    '入站时间（到件扫描记录里的扫描时间），2D/3D/4D 口径用这个字段而不是派件时间；查不到对应的到件扫描记录时为空，此时 dispatch48hMet/dispatch72hMet/dispatch96hMet 也会是空。' +
+    'ND 时效的通用公式是「签收时间-入站时间<=N*24小时」，2D/3D/4D 分别是 N=2/3/4 已经算好 dispatch48hMet/dispatch72hMet/dispatch96hMet 这三个字段；' +
+    '问到 5D 及以上这种没有现成字段的，直接用这个公式（N*24小时）对 scanDate/signDate 调 analyze_dataset 自己统计，不是没有口径',
   before11ExitMet: '11点出仓：派件时间是否在到件日的下一个分拣工作日（出仓日）当地时间 11:00 之前算好的逐单结果：Y=达标，N=未达标，空=未知（缺到件时间或派件时间）——跟"出仓派签达成分析"官方统计用的是同一套判定函数，但这里不接假期日历覆盖表，是单号/小批量核对口径，不是站点级官方出仓率，不要自己重新算',
   clientCodeBrand: '按 clientCode 分出的平台归属：temu=命中 Temu 专属 clientCode 名单，shein=命中 Shein 专属 clientCode，local=命中"优先客户配置"（即本地件），other=以上都不是——已经按项目唯一的 shared/clientCode/platformClientCodes 名单判断好，不要自己猜 clientCode 规则',
   deliveryTime: '派件时间，iMile 接口原样返回的墨尔本本地时间字符串——算两个时间点的时间差（比如判断是否<=24小时）可以直接用，但不能当成派件站点的本地时钟时间，各州相对墨尔本有时差',
@@ -143,29 +174,20 @@ export type CachedWaybillRow = Record<string, string> & { dispatch24hMet: 'Y' | 
 
 /**
  * 按单个 waybillNo 缓存导出结果，不是按整次请求的号集缓存——同一轮对话里问 {A,B} 再追问 {A}，
- * 后一问能直接命中缓存，不用等全套号集完全一致才算命中。进程内 Map，多进程/重启后各自为政，
- * 真要扛住横向扩容再换 Redis；10 分钟 TTL 只是为了别让缓存无限占内存，不代表数据本身 10 分钟内一定不变。
+ * 后一问能直接命中缓存，不用等全套号集完全一致才算命中。
  */
-const WAYBILL_ROW_CACHE_TTL_MS = 10 * 60 * 1000
-const waybillRowCache = new Map<string, { row: CachedWaybillRow; cachedAt: number }>()
+const waybillRowCache = createShortTermCache<CachedWaybillRow>()
 
 function waybillRowCacheKey(userId: string, waybillNo: string): string {
-  return `${userId}:${waybillNo}`
+  return `${userId}::${waybillNo}`
 }
 
 export function getCachedWaybillRow(userId: string, waybillNo: string, now = Date.now()): CachedWaybillRow | undefined {
-  const key = waybillRowCacheKey(userId, waybillNo)
-  const hit = waybillRowCache.get(key)
-  if (!hit) return undefined
-  if (now - hit.cachedAt > WAYBILL_ROW_CACHE_TTL_MS) {
-    waybillRowCache.delete(key)
-    return undefined
-  }
-  return hit.row
+  return waybillRowCache.get(waybillRowCacheKey(userId, waybillNo), now)
 }
 
 export function setCachedWaybillRow(userId: string, waybillNo: string, row: CachedWaybillRow, now = Date.now()): void {
-  waybillRowCache.set(waybillRowCacheKey(userId, waybillNo), { row, cachedAt: now })
+  waybillRowCache.set(waybillRowCacheKey(userId, waybillNo), row, now)
 }
 
 /**
@@ -185,23 +207,42 @@ async function buildStationTzLookup(stationNames: string[]): Promise<Map<string,
   return lookup
 }
 
-/** 纯函数，单测用：校验大脑给的参数是否足以确定查询范围（运单号或时间范围二选一） */
+/**
+ * 纯函数，单测用：校验大脑给的参数是否足以确定查询范围（运单号或时间范围二选一），
+ * dateRange 模式必须带 stationCode，waybillNos 模式可选。stationCode 是自由字符串，不在这里
+ * 枚举候选名单校验——站点是否真实存在由 stationQuery 能力动态核对，这里再维护一份候选名单
+ * 只会跟别的能力对不齐（见 orchestrator 系统提示词规则 9）。
+ */
 export function validateCenterWaybillQueryParams(rawArgs: unknown): CapabilityParamsResult {
   const args = (typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}) as {
     waybillNos?: unknown
     startDate?: unknown
     endDate?: unknown
+    stationCode?: unknown
   }
+  const rawStationCode = typeof args.stationCode === 'string' ? args.stationCode.trim() : ''
+
   const waybillNos = Array.isArray(args.waybillNos)
     ? args.waybillNos.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
     : []
   if (waybillNos.length) {
-    return { ok: true, params: { mode: 'waybillNos', waybillNos } satisfies CenterWaybillQueryParams }
-  }
-  if (typeof args.startDate === 'string' && args.startDate.trim() && typeof args.endDate === 'string' && args.endDate.trim()) {
     return {
       ok: true,
-      params: { mode: 'dateRange', startDate: args.startDate.trim(), endDate: args.endDate.trim() } satisfies CenterWaybillQueryParams,
+      params: { mode: 'waybillNos', waybillNos, ...(rawStationCode ? { stationCode: rawStationCode } : {}) } satisfies CenterWaybillQueryParams,
+    }
+  }
+  if (typeof args.startDate === 'string' && args.startDate.trim() && typeof args.endDate === 'string' && args.endDate.trim()) {
+    if (!rawStationCode) {
+      return {
+        ok: false,
+        error:
+          '按时间范围查时必须提供 stationCode——到件扫描记录是按单个站点查的，不给站点会查到别的站点的数据而不是报错，' +
+          '先用 stationQuery 核对清楚要查的是哪个站点',
+      }
+    }
+    return {
+      ok: true,
+      params: { mode: 'dateRange', startDate: args.startDate.trim(), endDate: args.endDate.trim(), stationCode: rawStationCode } satisfies CenterWaybillQueryParams,
     }
   }
   return { ok: false, error: '需要提供具体的运单号（waybillNos），或者明确的时间范围（startDate/endDate），二者至少要有一个' }
@@ -229,6 +270,7 @@ async function computeAndCacheBatchRows(
       dispatch24hMet: computeDispatch24hMet(row),
       dispatch48hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 48),
       dispatch72hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 72),
+      dispatch96hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 96),
       before11ExitMet: computeBefore11ExitMet(row, tz),
       clientCodeBrand: classifyClientCodeBrand(row.clientCode, priorityClientCodes),
       deliveryTimeLocal: row.deliveryTime?.trim() ? localDateTimeInTz(iMileStrToMs(row.deliveryTime), tz) : '',
@@ -285,7 +327,7 @@ async function fetchCenterWaybillRows(
   const normalizedToken = normalizeImileToken(token)
 
   if (typedParams.mode === 'waybillNos') {
-    scanDateByWaybillNo = await lookupScanDates(missingNos, normalizedToken, reportSubProgress)
+    scanDateByWaybillNo = await lookupScanDates(missingNos, normalizedToken, userId, reportSubProgress)
   }
 
   const { startTime, endTime } = wideSearchWindow()
@@ -295,38 +337,24 @@ async function fetchCenterWaybillRows(
   for (let i = 0; i < batches.length; i += 1) {
     if (await checkPauseRequested?.()) return { rows: [...cachedRows, ...rows], requestedWaybillNos: uniqueNos, paused: true }
 
-    await reportSubProgress?.(`正在创建导出任务（第 ${i + 1}/${batches.length} 批）…`)
-    const created = await createImileExportJob(normalizedToken, PAGE, {
-      jobType: 1,
-      bizType: BIZ_TYPE,
-      jobName: JOB_NAME,
-      titles: TITLES_XML,
-      queryContent: buildQueryContent({ waybillNos: batches[i], startTime, endTime }),
-    })
-    if (!created.ok) throw new Error(`中心运单查询${created.message}`)
-
-    const polled = await pollImileExportJob(
+    // 建任务/轮询/下载这一整条链路（含每一步的人话进度）都交给 fetchImileExportRows 统一编排，
+    // 这里只负责给每一步的文案加上"第 N/M 批"前缀，不再自己手动摆 4 个步骤
+    const result = await fetchImileExportRows(
       normalizedToken,
       PAGE,
-      { moduleId: MODULE_ID, userCode: created.userCode, jobType: 1, bizType: BIZ_TYPE, jobId: created.jobId },
+      { jobType: 1, bizType: BIZ_TYPE, jobName: JOB_NAME, titles: TITLES_XML, moduleId: MODULE_ID, queryContent: buildQueryContent({ waybillNos: batches[i], startTime, endTime }) },
+      CENTER_WAYBILL_QUERY_COLUMN_MAP,
       {
-        // 用真实进度（outCount 有没有在长）判断要不要继续等，不是数一个固定轮询次数——
-        // 批量变大之后导出本来就要花更久，固定次数很容易在正常进展中被误判成超时
-        onProgress: (status) => reportSubProgress?.(`任务已创建，正在轮询（已导出 ${status.outCount}/${status.totalCount}）…`),
         shouldAbort: checkPauseRequested,
+        onStep: (label) => reportSubProgress?.(`第 ${i + 1}/${batches.length} 批：${label}`),
       },
     )
-    if (!polled.ok) {
-      if (polled.status === POLL_ABORTED_STATUS) return { rows: [...cachedRows, ...rows], requestedWaybillNos: uniqueNos, paused: true }
-      throw new Error(`中心运单查询${polled.message}`)
+    if (!result.ok) {
+      if (result.status === POLL_ABORTED_STATUS) return { rows: [...cachedRows, ...rows], requestedWaybillNos: uniqueNos, paused: true }
+      throw new Error(`中心运单查询${result.message}`)
     }
-
-    await reportSubProgress?.('正在下载导出结果…')
-    const fileUrl = await fetchImileExportFileUrl(normalizedToken, PAGE, polled.outFilePath)
-    if (!fileUrl.ok) throw new Error(`中心运单查询${fileUrl.message}`)
-    const batchRows = await downloadImileExportRows(fileUrl.url, CENTER_WAYBILL_QUERY_COLUMN_MAP)
     // 这一批算好、缓存好才算数——下一批万一超时/被暂停，这一批已经落地的结果不会被一起丢掉
-    rows.push(...(await computeAndCacheBatchRows(batchRows, userId, scanDateByWaybillNo, fallbackRegionCode)))
+    rows.push(...(await computeAndCacheBatchRows(result.rows, userId, scanDateByWaybillNo, fallbackRegionCode)))
     if (i < batches.length - 1) await sleep(300)
   }
 
@@ -339,12 +367,15 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     '查询运单的详细信息，包括：当前派件司机、司机所属承运供应商；最新扫描/派件网点（可用来判断这个单' +
     '现在在哪个站点）；配送状态、完结状态、退件状态、拦截状态、NDR状态；下单/收件/派件/签收等时间线；' +
     '问题件上报时间/类型/原因；按 clientCode 分出的平台归属（temu/shein/本地件/其他）；以及按「签收时间-派件时间<=24小时」判断24H是否达标、' +
-    '按「签收时间-入站时间<=48/72小时」判断2D/3D是否达标（注意24H和2D/3D的起点字段不一样）、' +
+    '按「签收时间-入站时间<=N*24小时」判断 ND 时效是否达标（ND 通用公式：N=2/3/4 分别是2D/3D/4D，已经算好' +
+    'dispatch48hMet/dispatch72hMet/dispatch96hMet，注意24H和2D/3D/4D的起点字段不一样；N=5 及以上没有现成字段，' +
+    '用 scanDate/signDate 原始字段按同一公式调 analyze_dataset 自己统计）、' +
     '按「派件时间是否在出仓日11点前」判断是否11点前出仓（这些都是' +
-    '单运单/小批量快速核对，不是大盘的正式结算数字，24H/2D/3D 大盘统计请用 dispatch24h 能力）。' +
+    '单运单/小批量快速核对，不是大盘的正式结算数字，24H/ND 大盘统计请用 dispatch24h 能力）。' +
     '支持两种问法：1) 用户点名了具体运单号；2) 用户没给具体运单号、只给了时间范围/日期，会先按时间范围查' +
-    '到件扫描记录拿到原始运单号，再查详情。返回的是原始数据集，字段多、问法开放，拿到结果后要用 ' +
-    'analyze_dataset 对这批数据做具体提问才能回答用户的问题。',
+    '到件扫描记录拿到原始运单号，再查详情——这种按时间范围查的问法必须同时给出 stationCode（候选名单见本次调用的' +
+    '参数 schema），到件扫描记录这个上游接口本身是按单个站点查的，不给站点就没法确定查哪个站点，不能只给时间范围。' +
+    '返回的是原始数据集，字段多、问法开放，拿到结果后要用 analyze_dataset 对这批数据做具体提问才能回答用户的问题。',
   glossary: {
     dispatch24hMet:
       '本能力按「签收时间-派件时间<=24小时」这个简化口径逐单判断，和"24H派签达标率"大盘的结算口径不是一回事' +
@@ -352,7 +383,10 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
       '值为空（未知）通常是因为这个单还没签收或缺派件时间，不代表没达标',
     dispatch48hMet: '2D：按「签收时间-入站时间(scanDate)<=48小时」判断，起点是入站时间不是派件时间，跟 dispatch24hMet 不是同一个起点字段，不要混用',
     dispatch72hMet: '3D：口径同 dispatch48hMet，窗口是 72 小时',
-    scanDate: '入站时间，来自到件扫描记录；查不到对应记录时为空，此时 dispatch48hMet/dispatch72hMet 也是空（未知，不代表未达标）',
+    dispatch96hMet: '4D：口径同 dispatch48hMet，窗口是 96 小时',
+    scanDate:
+      '入站时间，来自到件扫描记录；查不到对应记录时为空，此时 dispatch48hMet/dispatch72hMet/dispatch96hMet 也是空（未知，不代表未达标）。' +
+      'ND 时效通用公式是「签收时间(signDate)-入站时间(scanDate)<=N*24小时」，N=2/3/4 已有现成字段，N=5 及以上按同一公式自己算',
     before11ExitMet:
       '11点出仓：派件时间是否在到件日的下一个分拣工作日当地时间 11 点前，跟官方"出仓派签达成分析"同一套判定逻辑，' +
       '但不接假期日历覆盖表，仅供单号核对，不能当作站点级官方出仓率',
@@ -372,7 +406,7 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
   availableFields: FIELD_DESCRIPTIONS,
 
   async loadCandidates(): Promise<Record<string, unknown>> {
-    return {} // 运单号不是一个可枚举的候选名单，不需要候选校验
+    return {} // 站点不枚举候选名单，见 validateCenterWaybillQueryParams 顶部注释
   },
 
   buildParamsSchema(): Record<string, unknown> {
@@ -382,6 +416,12 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
         waybillNos: { type: 'array', items: { type: 'string' }, description: '用户提到的运单号原文；提供了这个就不用再填时间范围' },
         startDate: { type: 'string', description: 'YYYY-MM-DD，没有具体运单号、只有时间范围时才填' },
         endDate: { type: 'string', description: 'YYYY-MM-DD' },
+        stationCode: {
+          type: 'string',
+          description:
+            '站点编码，按时间范围查（没给 waybillNos）时必填，按运单号查时可选（填了能让 2D/3D 入站时间核对更准）。' +
+            '不确定就先调用 stationQuery 核对出真实存在的站点编码再传。',
+        },
       },
     }
   },
@@ -392,13 +432,14 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
 
   async fetch(params, regionCode, _isSuperAdmin, userId, reportSubProgress, checkPauseRequested): Promise<CapabilityResult> {
     const typedParams = params as CenterWaybillQueryParams
-    const { rows, requestedWaybillNos, paused } = await fetchCenterWaybillRows(
-      typedParams,
-      userId,
-      regionCode,
-      reportSubProgress,
-      checkPauseRequested,
-    )
+    const run = () => fetchCenterWaybillRows(typedParams, userId, regionCode, reportSubProgress, checkPauseRequested)
+    // stationCode 一旦确定，整条链路（到件扫描查询 + 运单详情查询）都在这个 hubcode 上下文里跑——
+    // 这是 iMile 请求头统一封装的"全局参数槽"（AsyncLocalStorage，见 imile/shared.ts 的
+    // runWithImileHubcode/getRequestImileHubcode），下游任意一层 iMile 调用取 hubcode 都会自动拿到
+    // 这个值，不需要再逐层显式传参；没给 stationCode（纯按运单号查）就不设，走原来的默认行为
+    const { rows, requestedWaybillNos, paused } = typedParams.stationCode
+      ? await runWithImileHubcode(typedParams.stationCode, run)
+      : await run()
     if (paused) return { kind: 'paused' }
 
     const foundNos = new Set(rows.map((r) => r.waybillNo))

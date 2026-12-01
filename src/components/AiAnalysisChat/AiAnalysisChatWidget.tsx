@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { FloatButton, Input, Button, Popconfirm, message as antdMessage } from 'antd'
-import { MessageCircle, Square, Trash2 } from 'lucide-react'
+import { Input, Button, Popconfirm, Tooltip, message as antdMessage } from 'antd'
+import { Check, Sparkles, Square, Trash2 } from 'lucide-react'
 import { usePermission, PERMISSION_KEYS } from '../../hooks/usePermission'
 import { AdminDrawer } from '../Drawer/AdminDrawer'
 import {
@@ -13,8 +13,10 @@ import {
   type ChatMessage,
 } from '../../api/aiAnalysisApi'
 import { MarkdownRenderer } from '../Markdown/MarkdownRenderer'
+import './aiAnalysisChat.css'
 
 const LAST_CONVERSATION_KEY = 'ai-analysis:last-conversation-id'
+const SAMPLE_QUESTION = 'ADL DS 这个站点上周的 24H 派签达标率怎么样，按供应商拆一下'
 
 function readLastConversationId(): string | undefined {
   try {
@@ -32,13 +34,18 @@ function writeLastConversationId(id: string): void {
   }
 }
 
+type AiAnalysisChatWidgetProps = {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}
+
 /**
- * 全局悬浮 AI 对话入口（右下角）：对话历史持久化在服务端（刷新页面不丢），
- * 通过 SSE 实时展示 agent 当前执行到哪一步，不是固定的几个阶段格子，而是持续滚动的事件日志。
+ * AI 对话面板：入口按钮在顶部 header（见 AiAnalysisHeaderButton），open 状态由上层控制。
+ * 对话历史持久化在服务端（刷新页面不丢），通过 SSE 实时展示 agent 当前执行到哪一步，
+ * 不是固定的几个阶段格子，而是持续滚动的事件日志。
  */
-export function AiAnalysisChatWidget() {
+export function AiAnalysisChatWidget({ open, onOpenChange }: AiAnalysisChatWidgetProps) {
   const allowed = usePermission(PERMISSION_KEYS.menuAiAnalysis)
-  const [open, setOpen] = useState(false)
   const [conversationId, setConversationId] = useState<string | undefined>(() => readLastConversationId())
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [activeRunEvents, setActiveRunEvents] = useState<AgentRunEvent[] | null>(null)
@@ -168,105 +175,121 @@ export function AiAnalysisChatWidget() {
   }
 
   return (
-    <>
-      <FloatButton
-        icon={<MessageCircle className="h-4.5 w-4.5" />}
-        onClick={() => setOpen(true)}
-        tooltip="AI 数据分析"
-      />
-      <AdminDrawer
-        open={open}
-        onClose={() => setOpen(false)}
-        width={480}
-        title="AI 数据分析"
-        subtitle="用自然语言提问即可"
-      >
-        <div className="flex h-full flex-col">
-          {(messages.length > 0 || activeRunEvents) && (
-            <div className="flex justify-end pb-2">
-              <Popconfirm
-                title="清空这个对话？"
-                description="删除后无法恢复，之后提问会开始一个新对话。"
-                okText="清空"
-                cancelText="取消"
-                onConfirm={handleClearConversation}
-              >
-                <Button type="text" icon={<Trash2 className="h-4 w-4" />}>
-                  清空对话
-                </Button>
-              </Popconfirm>
+    <AdminDrawer
+      open={open}
+      onClose={() => onOpenChange(false)}
+      width={480}
+      title="AI 数据分析"
+      subtitle="用自然语言提问即可"
+      headerExtra={
+        (messages.length > 0 || activeRunEvents) && (
+          <Tooltip title="清空对话">
+            <Popconfirm
+              title="清空这个对话？"
+              description="删除后无法恢复，之后提问会开始一个新对话。"
+              okText="清空"
+              cancelText="取消"
+              onConfirm={handleClearConversation}
+            >
+              <button type="button" aria-label="清空对话" className="aic-header-clear">
+                <Trash2 className="h-4 w-4" />
+              </button>
+            </Popconfirm>
+          </Tooltip>
+        )
+      }
+    >
+      <div className="aic-panel">
+        <div ref={listRef} className="aic-list">
+          {messages.length === 0 && !activeRunEvents && (
+            <div className="aic-welcome">
+              <div className="aic-welcome__icon">
+                <Sparkles className="h-4.5 w-4.5" />
+              </div>
+              <div className="aic-welcome__title">说说你想看的数据</div>
+              <div className="aic-welcome__hint">例如</div>
+              <button type="button" className="aic-suggestion" onClick={() => setInput(SAMPLE_QUESTION)}>
+                {SAMPLE_QUESTION}
+              </button>
             </div>
           )}
-          <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto pb-3">
-            {messages.length === 0 && !activeRunEvents && (
-              <div className="text-sm text-slate-400">
-                例如：「ADL DS 这个站点上周的 24H 派签达标率怎么样，按供应商拆一下」
+          {messages.map((m, i) =>
+            m.role === 'user' ? (
+              <div key={i} className="aic-row aic-row--user">
+                <div className="aic-bubble aic-bubble--user">{m.content}</div>
               </div>
-            )}
-            {messages.map((m, i) =>
-              m.role === 'user' ? (
-                <div key={i} className="flex justify-end">
-                  <div className="max-w-[85%] whitespace-pre-wrap rounded-lg bg-blue-600 px-3 py-2 text-sm text-white">
-                    {m.content}
-                  </div>
-                </div>
-              ) : (
-                <div key={i} className="flex justify-start">
-                  <div className="max-w-[90%] rounded-lg bg-slate-100 px-3 py-2 text-slate-800">
-                    <MarkdownRenderer content={m.content} />
-                  </div>
-                </div>
-              ),
-            )}
-            {activeRunEvents && (
-              <div className="flex justify-start">
-                <div className="max-w-[90%] space-y-1 rounded-lg bg-slate-100 px-3 py-2">
-                  {activeRunEvents.length === 0 && (
-                    <div className="text-xs text-slate-400">已收到，正在排队…</div>
-                  )}
-                  {activeRunEvents.map((e, i) => (
-                    <div
-                      key={e.seq}
-                      className={
-                        i === activeRunEvents.length - 1
-                          ? 'animate-pulse text-xs text-slate-600'
-                          : 'text-xs text-slate-400'
-                      }
-                    >
-                      {e.label}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex gap-2 border-t border-[var(--admin-line)] pt-3">
-            <Input.TextArea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onPressEnter={(e) => {
-                if (!e.shiftKey) {
-                  e.preventDefault()
-                  handleSend()
-                }
-              }}
-              placeholder="输入你想分析的问题，回车发送"
-              autoSize={{ minRows: 1, maxRows: 4 }}
-              disabled={loading}
-            />
-            {loading ? (
-              <Button icon={<Square className="h-4 w-4" />} onClick={handlePause}>
-                停止
-              </Button>
             ) : (
-              <Button type="primary" onClick={handleSend} disabled={!input.trim()}>
-                发送
-              </Button>
-            )}
-          </div>
+              <div key={i} className="aic-row aic-row--assistant">
+                <span className="aic-avatar">
+                  <Sparkles className="h-3.5 w-3.5" />
+                </span>
+                <div className="aic-bubble aic-bubble--assistant">
+                  <MarkdownRenderer content={m.content} />
+                </div>
+              </div>
+            ),
+          )}
+          {activeRunEvents && (
+            <div className="aic-row aic-row--assistant">
+              <span className="aic-avatar">
+                <Sparkles className="h-3.5 w-3.5" />
+              </span>
+              <div className="aic-thinking">
+                <div className="aic-thinking__head">
+                  <Sparkles className="aic-thinking__head-icon h-3.5 w-3.5" />
+                  正在分析
+                </div>
+                {activeRunEvents.length === 0 ? (
+                  <div className="aic-typing">
+                    <span className="aic-typing__dot" />
+                    <span className="aic-typing__dot" />
+                    <span className="aic-typing__dot" />
+                  </div>
+                ) : (
+                  <ol className="aic-steps">
+                    {activeRunEvents.map((e, i) => (
+                      <li
+                        key={e.seq}
+                        className={i === activeRunEvents.length - 1 ? 'aic-step aic-step--active' : 'aic-step'}
+                      >
+                        <span className="aic-step__dot">
+                          {i === activeRunEvents.length - 1 ? null : <Check className="h-2.5 w-2.5" />}
+                        </span>
+                        <span className="aic-step__label">{e.label}</span>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            </div>
+          )}
         </div>
-      </AdminDrawer>
-    </>
+
+        <div className="aic-composer">
+          <Input.TextArea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onPressEnter={(e) => {
+              if (!e.shiftKey) {
+                e.preventDefault()
+                handleSend()
+              }
+            }}
+            placeholder="输入你想分析的问题，回车发送"
+            autoSize={{ minRows: 1, maxRows: 4 }}
+            disabled={loading}
+          />
+          {loading ? (
+            <Button icon={<Square className="h-4 w-4" />} onClick={handlePause}>
+              停止
+            </Button>
+          ) : (
+            <Button type="primary" onClick={handleSend} disabled={!input.trim()}>
+              发送
+            </Button>
+          )}
+        </div>
+      </div>
+    </AdminDrawer>
   )
 }

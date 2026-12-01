@@ -42,6 +42,7 @@ export async function runCodeGenReducer(
   question: string,
   rows: Record<string, string>[],
   fieldDescriptions: Record<string, string>,
+  emit?: (label: string) => Promise<void>,
 ): Promise<CodeGenReducerResult> {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
   if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
@@ -56,12 +57,16 @@ export async function runCodeGenReducer(
   let lastError = ''
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     if (lastError) {
+      await emit?.(`生成的代码执行报错（${lastError}），正在重新生成…`)
       messages.push({ role: 'user', content: `上一次生成的代码运行报错：${lastError}\n请修正后重新只输出 analyze 函数。` })
+    } else {
+      await emit?.('正在编写分析代码…')
     }
     const completion = await client.chat.completions.create({ model, temperature: 0.2, messages })
     const code = extractCode(completion.choices[0]?.message.content ?? '')
     messages.push({ role: 'assistant', content: code })
 
+    await emit?.(`代码已生成，正在沙箱中对全量 ${rows.length} 条数据执行…`)
     const run = runGeneratedReducer(code, rows, SANDBOX_TIMEOUT_MS)
     if (run.ok) return { ok: true, result: run.result }
     lastError = run.error

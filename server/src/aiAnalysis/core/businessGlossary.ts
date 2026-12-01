@@ -53,6 +53,22 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     status: 'ready',
   },
   {
+    term: '4D',
+    description: '签收时间-入站时间<=96小时，口径同 2D/3D（起点也是入站时间，不是派件时间），窗口是 96 小时。运单数据里的 dispatch96hMet 字段已经判断好。',
+    relatedCapabilityIds: ['centerWaybillQuery'],
+    status: 'ready',
+  },
+  {
+    term: 'ND（5D及以上）',
+    description:
+      '"N天时效"的通用口径：签收时间-入站时间<=N*24小时，N是数字，跟 2D/3D/4D 是完全同一套公式（起点都是入站时间 scanDate，不是派件时间）。' +
+      '2/3/4 已经有现成算好的字段（dispatch48hMet/dispatch72hMet/dispatch96hMet），N=5 及以上没有专门字段，' +
+      '用 centerWaybillQuery 返回的 scanDate/signDate 两个原始字段，调用 analyze_dataset 按「signDate-scanDate<=N*24小时」这个公式自己统计，' +
+      '不是没有口径、也不能套用 24H 派签那个以派件时间为起点的公式。',
+    relatedCapabilityIds: ['centerWaybillQuery'],
+    status: 'ready',
+  },
+  {
     term: '11点出仓',
     description: '派件时间是否在到件日的下一个分拣工作日（出仓日）当地时间 11:00 之前——跟"出仓派签达成分析"官方统计用的是同一套判定函数。运单数据里的 before11ExitMet 字段已经判断好（单号/小批量核对口径，站点级官方出仓率不在这个能力里）。',
     relatedCapabilityIds: ['centerWaybillQuery'],

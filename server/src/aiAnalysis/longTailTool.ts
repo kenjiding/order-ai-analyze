@@ -3,10 +3,7 @@ import { localDateInTz, resolveRegionTz } from '../imile/ausTimezone'
 import { fetchInHubWaybillInventory } from '../imile/inHubWaybillInventory'
 import { normalizeImileToken } from '../imile/shared'
 import { computeDayRange } from './core/dayRange'
-import { loadStationCandidates } from './dispatch24hTool'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
-
-type LongTailCandidates = { stations: Array<{ stationCode: string; stationName: string }> }
 
 export type LongTailParams = { stationCode: string; minDays: number; maxDays?: number }
 
@@ -14,18 +11,19 @@ const FIELD_DESCRIPTIONS: Record<string, string> = {
   waybillNo: '运单号——这个接口只返回去重后的运单号列表，要看司机/商家编码等明细，再拿这些单号调 centerWaybillQuery 查详情',
 }
 
-/** 纯函数，单测用：校验大脑给的参数（站点要在候选名单里，minDays 必填且非负，maxDays 不能小于 minDays） */
-export function validateLongTailParams(rawArgs: unknown, candidates: LongTailCandidates): CapabilityParamsResult {
+/**
+ * 纯函数，单测用：校验大脑给的参数（minDays 必填且非负，maxDays 不能小于 minDays）。
+ * stationCode 是自由字符串，不在这里枚举候选名单校验——站点是否真实存在由 stationQuery 能力
+ * 动态核对，这里再维护一份候选名单只会跟别的能力对不齐（见 orchestrator 系统提示词规则 9）。
+ */
+export function validateLongTailParams(rawArgs: unknown): CapabilityParamsResult {
   const args = (typeof rawArgs === 'object' && rawArgs !== null ? rawArgs : {}) as {
     stationCode?: unknown
     minDays?: unknown
     maxDays?: unknown
   }
   if (typeof args.stationCode !== 'string' || !args.stationCode.trim()) {
-    return { ok: false, error: '缺少 stationCode，必须是候选名单里的站点编码' }
-  }
-  if (!candidates.stations.some((s) => s.stationCode === args.stationCode)) {
-    return { ok: false, error: '站点不在当前账号权限范围内的候选名单里，换一个候选名单内的站点编码重试' }
+    return { ok: false, error: '缺少 stationCode，先用 stationQuery 核对出要查的站点对应的编码' }
   }
   if (typeof args.minDays !== 'number' || !Number.isFinite(args.minDays) || args.minDays < 0) {
     return { ok: false, error: '缺少 minDays（至少多少天未处理才算长尾单），必须是非负数字，比如 >=15 天就填 15' }
@@ -50,21 +48,15 @@ export const longTailCapability: CapabilityDefinition = {
   },
   availableFields: FIELD_DESCRIPTIONS,
 
-  async loadCandidates(regionCode, isSuperAdmin): Promise<Record<string, unknown>> {
-    const stations = await loadStationCandidates(regionCode, isSuperAdmin)
-    return { stations } satisfies LongTailCandidates
+  async loadCandidates(): Promise<Record<string, unknown>> {
+    return {} // 站点不枚举候选名单，见 validateLongTailParams 顶部注释
   },
 
-  buildParamsSchema(candidates): Record<string, unknown> {
-    const typed = candidates as LongTailCandidates
+  buildParamsSchema(): Record<string, unknown> {
     return {
       type: 'object',
       properties: {
-        stationCode: {
-          type: 'string',
-          enum: typed.stations.map((s) => s.stationCode),
-          description: `候选站点：${JSON.stringify(typed.stations)}`,
-        },
+        stationCode: { type: 'string', description: '站点编码，不确定就先调用 stationQuery 核对出真实存在的站点编码再传' },
         minDays: { type: 'number', description: '至少多少天未处理才算长尾单，必填，比如">=15天"就填 15' },
         maxDays: { type: 'number', description: '天数区间的上限，不传表示"大于等于 minDays 天"没有上限，比如"3到6天"就是 minDays=3、maxDays=6' },
       },
@@ -72,8 +64,8 @@ export const longTailCapability: CapabilityDefinition = {
     }
   },
 
-  validateParams(rawArgs, candidates): CapabilityParamsResult {
-    return validateLongTailParams(rawArgs, candidates as LongTailCandidates)
+  validateParams(rawArgs): CapabilityParamsResult {
+    return validateLongTailParams(rawArgs)
   },
 
   async fetch(params, regionCode, _isSuperAdmin, userId): Promise<CapabilityResult> {
