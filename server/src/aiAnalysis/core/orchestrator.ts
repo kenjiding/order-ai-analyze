@@ -8,6 +8,7 @@ import { BUSINESS_GLOSSARY } from './businessGlossary'
 import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
 import { buildCapabilityTool } from './schemaBuilder'
 import { createShortTermCache } from './shortTermCache'
+import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow, wrapUntrustedData } from './trustBoundary'
 import type { CapabilityDefinition, CapabilityResult, CollectedCapabilityResult } from './capability'
 
 /** 能力调用结果的粗粒度兜底缓存：参数完全一样才命中——跟某个能力自己内部更细粒度的缓存（比如
@@ -16,6 +17,16 @@ const capabilityResultCache = createShortTermCache<CapabilityResult>()
 
 /** 一次问答最多调用这么多次能力/analyzeDataset——硬上限，防止死循环/token 爆（仓库规则 6） */
 const MAX_ITERATIONS = 6
+
+/** 这次 run 的资源预算：轮次和墙钟是耗尽同一份预算的两种方式，耗尽后走同一套降级收尾逻辑（见循环尾部），
+ * 不是两套互相独立的机制——外层 aiAgentRunHandler.ts 的超时只是这里检查点来不及触发时的最后保底 */
+export type RunBudget = { deadlineAt: number; maxIterations: number; maxTokensPerCall: number }
+export function createRunBudget(): RunBudget {
+  // maxTokensPerCall 故意给得宽松：call_capability 的 arguments 里可能是用户一次粘贴的几百个运单号
+  // （centerWaybillQuery/longTailTool 都没有对列表长度设上限），这个硬顶只用来堵"理论上无限"的缺口，
+  // 不能顶到真实业务场景会用到的长度——8192 接近主流模型的默认输出上限，留足够余量。
+  return { deadlineAt: Date.now() + 8 * 60_000, maxIterations: MAX_ITERATIONS, maxTokensPerCall: 8192 }
+}
 
 export type AgentRunArtifact =
   | { status: 'done'; report: string; results: CollectedCapabilityResult[] }
@@ -234,6 +245,7 @@ function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): st
     '10) 用 centerWaybillQuery 按时间范围查（没给具体运单号）时，必须先用 stationQuery 核对出站点编码再调用——' +
       '这个能力底层的到件扫描查询接口是按单个站点查的，站点传错或不传，接口不会报错，而是悄悄返回另一个站点的数据，' +
       '绝对不能在不确定站点编码的情况下先猜一个值就调用。',
+    '11) ' + UNTRUSTED_DATA_RULE,
   ].join('\n\n')
 }
 
@@ -253,7 +265,7 @@ function buildResumeContextNote(collected: CollectedCapabilityResult[]): string 
   return (
     `上一次分析执行到一半被用户暂停了，已经收集到以下数据（如果这次问题还需要同样范围的数据，直接再调用一次对应能力即可，` +
     `已经查过的部分会自动跳过、只补没查到的，不会重新查一遍；如果这次问的是不相关的问题，忽略这些数据，按新问题重新规划）：\n` +
-    JSON.stringify(collected.map((c) => ({ capabilityId: c.capabilityId, result: c.result })))
+    wrapUntrustedData(collected.map((c) => ({ capabilityId: c.capabilityId, result: c.result })))
   )
 }
 
@@ -301,8 +313,9 @@ export async function runAgentOrchestrator(
   ]
 
   const collected: CollectedCapabilityResult[] = [...(priorCheckpoint?.collected ?? [])]
+  const budget = createRunBudget()
 
-  for (let iteration = 0; iteration < MAX_ITERATIONS; iteration += 1) {
+  for (let iteration = 0; iteration < budget.maxIterations && Date.now() < budget.deadlineAt; iteration += 1) {
     if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
 
     const toolSchemas: ChatCompletionTool[] = [
@@ -322,6 +335,7 @@ export async function runAgentOrchestrator(
     const completion = await client.chat.completions.create({
       model,
       temperature: 0.2,
+      max_tokens: budget.maxTokensPerCall,
       tools: toolSchemas,
       tool_choice: 'required',
       messages: conversation,
@@ -358,7 +372,7 @@ export async function runAgentOrchestrator(
       const analyzed = await analyzeDataset(decision.datasetId, decision.question, emit)
       if (analyzed.ok) collected.push({ capabilityId: 'analyzeDataset', glossary: {}, result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] } })
       const toolResultContent = analyzed.ok ? { ok: true, result: analyzed.result } : { ok: false, error: analyzed.error }
-      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(toolResultContent) })
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(toolResultContent) })
       continue
     }
 
@@ -399,8 +413,11 @@ export async function runAgentOrchestrator(
     }
     if (fetched.kind === 'computed') {
       collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result })
-      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(fetched.result) })
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(fetched.result) })
     } else {
+      // 注意：存进 registerDataset 的必须是未裁剪的全量 rows——这批数据后面会原样喂给 vm 沙箱做真实统计
+      // 计算（见 analyzeDataset/codeGenReducer），裁剪字段长度会让涉及这些字段的计算结果悄悄算错，
+      // 且不会有任何 caveat 提示。裁剪只能加在"展示给模型看的样例"这一层，下面单独对 sampleRows 处理。
       const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions)
       const description = describeDataset(datasetId)
       // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
@@ -411,12 +428,17 @@ export async function runAgentOrchestrator(
       if (description && fetched.rows.length > description.sampleRows.length) {
         caveats.push(`共 ${fetched.rows.length} 条记录，下面只是样例，完整统计请对 datasetId=${datasetId} 调用 analyze_dataset`)
       }
+      const sanitizedSampleRows = (description?.sampleRows ?? []).map(sanitizeBusinessRow)
       collected.push({
         capabilityId: capability.id,
         glossary: capability.glossary,
-        result: { kind: 'content', content: JSON.stringify(description?.sampleRows ?? []), caveats },
+        result: { kind: 'content', content: JSON.stringify(sanitizedSampleRows), caveats },
       })
-      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(description) })
+      conversation.push({
+        role: 'tool',
+        tool_call_id: decision.toolCallId,
+        content: wrapUntrustedData(description ? { ...description, sampleRows: sanitizedSampleRows } : description),
+      })
     }
   }
 

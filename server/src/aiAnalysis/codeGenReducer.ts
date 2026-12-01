@@ -1,5 +1,6 @@
 import { createDeepSeekClient } from '../openaiClient'
 import { runGeneratedReducer } from './codeSandbox'
+import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow } from './core/trustBoundary'
 
 /** 1 分钟——数据量大、逻辑复杂时 3s 容易误杀正常计算，放宽到 1 分钟，仍然是个硬上限不会无限挂着 */
 const SANDBOX_TIMEOUT_MS = 60_000
@@ -12,7 +13,8 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
     '可用字段及含义：',
     JSON.stringify(fieldDescriptions, null, 2),
     '数据样例（只是示例，不代表全部数据，实际数据条数可能更多）：',
-    JSON.stringify(sampleRows.slice(0, 3), null, 2),
+    JSON.stringify(sampleRows.slice(0, 3).map(sanitizeBusinessRow), null, 2),
+    UNTRUSTED_DATA_RULE,
     '要求：',
     '1. 只输出一个函数：function analyze(rows) { ... return 结果 }，不要输出任何解释文字，不要用 ```包裹。',
     '2. rows 是运单记录数组，结构跟上面的样例一致，所有字段值都是字符串，数值/日期需要自己转换，缺失值是空字符串。',

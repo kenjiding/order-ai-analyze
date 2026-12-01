@@ -31,3 +31,10 @@ test('runGeneratedReducer: 沙箱里拿不到 require/process，碰到报错而�
   const run = runGeneratedReducer(code, [], 1000)
   assert.deepEqual(run, { ok: true, result: 'undefined' })
 })
+
+test('runGeneratedReducer: 代码过长直接拒绝，不进 vm 编译', () => {
+  const hugeCode = `function analyze(rows) { return "${'x'.repeat(20_001)}"; }`
+  const run = runGeneratedReducer(hugeCode, [], 1000)
+  assert.equal(run.ok, false)
+  assert.match((run as { ok: false; error: string }).error, /过长/)
+})

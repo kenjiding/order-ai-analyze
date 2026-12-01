@@ -1,5 +1,6 @@
 import { createDeepSeekClient } from '../openaiClient'
 import type { CollectedCapabilityResult } from './core/capability'
+import { UNTRUSTED_DATA_RULE, wrapUntrustedData } from './core/trustBoundary'
 
 function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomplete: boolean): string {
   const glossary = Object.assign({}, ...entries.map((e) => e.glossary))
@@ -20,14 +21,13 @@ function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomple
   if (incomplete) {
     lines.push('本次信息收集没有在限定的调用次数内查全，必须在报告开头明确提示"以下结果基于已查到的部分数据，可能不完整"。')
   }
+  lines.push(UNTRUSTED_DATA_RULE)
   return lines.join('\n\n')
 }
 
 function buildComposeUserContent(entries: CollectedCapabilityResult[], question: string): string {
-  return `用户这次问的问题：${question}\n\n数据（按调用顺序，可能包含跟这次问题无关的历史数据）：\n${JSON.stringify(
+  return `用户这次问的问题：${question}\n\n数据（按调用顺序，可能包含跟这次问题无关的历史数据）：\n${wrapUntrustedData(
     entries.map((e) => ({ source: e.capabilityId, ...e.result })),
-    null,
-    2,
   )}`
 }
 

@@ -9,7 +9,11 @@ export type SandboxRunResult = { ok: true; result: unknown } | { ok: false; erro
  * 代码来源是我们自己发起的受信 LLM 调用，不是外部用户直接提交的代码，
  * node vm 不是真正的安全边界，但对这个场景够用。
  */
+/** 明显退化/失控的生成结果直接拒绝，省掉一次 vm 编译 + 最多 timeoutMs 的等待 */
+const MAX_CODE_LENGTH = 20_000
+
 export function runGeneratedReducer(code: string, rows: Record<string, string>[], timeoutMs: number): SandboxRunResult {
+  if (code.length > MAX_CODE_LENGTH) return { ok: false, error: `生成的代码过长（${code.length} 字符），已拒绝执行` }
   const context = vm.createContext({ rows, result: undefined })
   try {
     const script = new vm.Script(`${code}\nresult = analyze(rows);`)

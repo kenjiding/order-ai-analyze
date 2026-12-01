@@ -34,6 +34,18 @@ async function findActiveRunJobIds(conversationId: string): Promise<string[]> {
   return rows.map((r) => r.id)
 }
 
+/** 全局 job 并发池只有 2~8，单个用户不限速地连续提问会变相占满并发池、挤占其他用户——
+ * 按 createdBy（不区分会话）查这个用户是否已经有一个还没跑完的分析任务 */
+async function hasActiveRunJob(userId: string): Promise<boolean> {
+  const db = getDb()
+  const [row] = await db
+    .select({ id: schema.jobs.id })
+    .from(schema.jobs)
+    .where(and(eq(schema.jobs.type, AI_AGENT_RUN_JOB_TYPE), eq(schema.jobs.createdBy, userId), inArray(schema.jobs.status, ['pending', 'running'])))
+    .limit(1)
+  return Boolean(row)
+}
+
 /** 这个会话最近一个 ai-agent.run job 是不是被暂停收尾的——是的话把它收集到的数据带进下一轮，模型自己判断要不要用 */
 async function findPriorCheckpoint(conversationId: string): Promise<{ collected: CollectedCapabilityResult[] } | undefined> {
   const db = getDb()
@@ -69,6 +81,8 @@ aiAnalysisRouter.post('/query', requirePermission('menu:ai-analysis'), async (re
 
   const userId = (req as AuthenticatedRequest).authUser?.id
   if (!userId) return res.status(401).json({ error: '未登录' })
+
+  if (await hasActiveRunJob(userId)) return res.status(429).json({ error: '上一个问题还在处理中，请等它完成后再提问' })
 
   const regionCode = requestRegionCode(req)
   const isSuperAdmin = requestIsSuperAdmin(req)

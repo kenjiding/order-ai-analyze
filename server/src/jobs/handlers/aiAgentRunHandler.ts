@@ -9,6 +9,27 @@ export const AI_AGENT_RUN_JOB_TYPE = 'ai-agent.run'
 
 export type { AgentRunArtifact }
 
+/** orchestrator 内部的 RunBudget（8 分钟）是主力收尾路径——轮次/墙钟耗尽都会走优雅降级。
+ * 这里只是它的检查点因为某次 await 真的卡死（连下一轮循环头部都到不了）而来不及触发时的最后保底，
+ * 留出 2 分钟余量给收尾时再调一次 composeFinalReport 的耗时，正常情况下不会先于内部预算触发 */
+const RUN_TIMEOUT_MS = 10 * 60_000
+
+async function withRunTimeout<T>(promise: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`AI 分析超时（超过 ${RUN_TIMEOUT_MS / 60_000} 分钟未完成）`)), RUN_TIMEOUT_MS)
+    promise.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
 type AiAgentRunPayload = {
   conversationId?: string
   messages?: ChatMessage[]
@@ -49,14 +70,16 @@ export const aiAgentRunHandler: JobHandler = {
     }
 
     await emit('正在理解你的问题…')
-    const artifact = await runAgentOrchestrator(
-      messages,
-      regionCode,
-      isSuperAdmin,
-      payload.userId ?? '',
-      emit,
-      ctx.checkPauseRequested,
-      payload.priorCheckpoint,
+    const artifact = await withRunTimeout(
+      runAgentOrchestrator(
+        messages,
+        regionCode,
+        isSuperAdmin,
+        payload.userId ?? '',
+        emit,
+        ctx.checkPauseRequested,
+        payload.priorCheckpoint,
+      ),
     )
     await emit(artifact.status === 'paused' ? '已暂停' : '完成')
     return finish(artifact)

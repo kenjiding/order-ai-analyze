@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveOrchestratorDecision, type OrchestratorModelMessage } from './orchestrator'
+import { createRunBudget, resolveOrchestratorDecision, type OrchestratorModelMessage } from './orchestrator'
 
 const capabilityIds = new Set(['dispatch24h', 'supplierConfig'])
 
@@ -82,4 +82,12 @@ test('工具参数不是合法 JSON → 当成空对象，不抛异常', () => {
   const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'dispatch24h', arguments: '不是 json' } }] }
   const result = resolveOrchestratorDecision(message, capabilityIds)
   assert.deepEqual(result, { action: 'call_capability', toolCallId: 'c1', capabilityId: 'dispatch24h', rawArgs: {} })
+})
+
+test('createRunBudget: 墙钟预算约 8 分钟，轮次预算跟 MAX_ITERATIONS 一致', () => {
+  const before = Date.now()
+  const budget = createRunBudget()
+  assert.equal(budget.maxIterations, 6)
+  assert.equal(budget.maxTokensPerCall, 8192)
+  assert.ok(budget.deadlineAt > before + 7 * 60_000 && budget.deadlineAt <= before + 8 * 60_000 + 1000)
 })
