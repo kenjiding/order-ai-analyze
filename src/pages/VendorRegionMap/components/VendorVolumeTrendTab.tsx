@@ -183,7 +183,16 @@ export function VendorVolumeTrendTab({ trend }: Props) {
             <Button type="primary" loading={trend.loading} onClick={() => void trend.query()}>
               {t('query')}
             </Button>
-            <span className="vrm-field__hint">{t('trend.queryHint')}</span>
+            {trend.exportProgress ? (
+              <span className="vrm-field__hint">
+                {t('exportProgress', {
+                  outCount: trend.exportProgress.outCount,
+                  totalCount: trend.exportProgress.totalCount,
+                })}
+              </span>
+            ) : (
+              <span className="vrm-field__hint">{t('trend.queryHint')}</span>
+            )}
           </div>
           <label className="vrm-field">
             <span className="vrm-field__label">{t('trend.granularity.label')}</span>

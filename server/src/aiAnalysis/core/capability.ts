@@ -26,6 +26,8 @@ export type CapabilityParamsResult = { ok: true; params: unknown } | { ok: false
 export type CapabilityDefinition = {
   readonly id: string
   readonly description: string
+  /** 思维链里"正在使用能力：xxx"展示用的短文案；不填就直接用 description（给模型路由看的，往往太长太细，不适合展示给用户） */
+  readonly summary?: string
   readonly glossary: Record<string, string>
   /**
    * 这个能力如果会返回开放数据集（kind: 'dataset'），这里列出真实能拿到的全部字段（字段名 → 中文含义，
@@ -64,4 +66,12 @@ export type CapabilityProvider = {
 }
 
 /** orchestrator 循环里每调用一次能力/analyzeDataset 积累下来的一条结果，收尾时一起交给报告生成 */
-export type CollectedCapabilityResult = { capabilityId: string; glossary: Record<string, string>; result: ToolRunResult }
+export type CollectedCapabilityResult = {
+  capabilityId: string
+  glossary: Record<string, string>
+  result: ToolRunResult
+  /** 这条结果对应的开放数据集 id/字段（只有 kind:'dataset' 或 analyzeDataset 产出的结果才有），
+   *  用于跨轮结构化溯源，见 messageMetadata.ts */
+  datasetId?: string
+  fields?: string[]
+}

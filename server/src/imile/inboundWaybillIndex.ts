@@ -17,6 +17,13 @@ import {
   type Dispatch24hWaybillRow,
 } from '../vendorAnalysis/dispatch24hAggregate'
 import { requestImileApi } from './client'
+import {
+  inboundCacheToday,
+  fetchAndStoreInboundScanDays,
+  loadInboundScanCacheDay,
+  purgeOldInboundScanCache,
+  waybillIndexFromScanRows,
+} from './inboundScanCache'
 import { fetchPaginatedResultRows } from './paginatedQuery'
 import {
   buildImilePortalHeaders,
@@ -122,26 +129,8 @@ function extractWaybillNos(records: unknown[]): string[] {
   return [...nos]
 }
 
+/** 未出仓单的路由码 / 商家编码，从到件扫描缓存行还原（见 waybillIndexFromScanRows）。 */
 export type InboundRouteInfo = { routeCode: string; clientCode: string }
-
-/**
- * inbound/query 原始记录里的 routeCode/clientCode，按 waybillNo 建索引。
- * 24H 派签明细（OFD 报表/delivered/query/problem/search）都只对出仓/签收/报问题过的单才有数据，
- * 未出仓单的路由码只能从这里兜底（Janus 换掉后唯一还能拿到未出仓单路由码的地方）。
- */
-function extractInboundRouteInfo(records: unknown[]): Map<string, InboundRouteInfo> {
-  const map = new Map<string, InboundRouteInfo>()
-  for (const row of records) {
-    if (!isRecord(row)) continue
-    const no = typeof row.waybillNo === 'string' ? row.waybillNo.trim() : ''
-    if (!no || map.has(no)) continue
-    map.set(no, {
-      routeCode: typeof row.routeCode === 'string' ? row.routeCode.trim() : '',
-      clientCode: typeof row.clientCode === 'string' ? row.clientCode.trim() : '',
-    })
-  }
-  return map
-}
 
 function normalizeWaybillNos(raw: unknown): string[] | null {
   if (!Array.isArray(raw)) return null
@@ -299,6 +288,8 @@ export async function purgeOldInboundWaybillIndex(keepDays = INBOUND_INDEX_RETEN
     .where(lt(schema.stationInboundWaybillIndex.dataDate, cutoffDate))
     .returning({ stationCode: schema.stationInboundWaybillIndex.stationCode })
 
+  await purgeOldInboundScanCache(cutoffDate)
+
   return deleted.length
 }
 
@@ -361,7 +352,7 @@ function logInboundIndexPrefetch(input: {
 }): void {
   const tag = input.label?.trim() ? ` ${input.label.trim()}` : ''
   console.log(
-    `[inbound-index/pre]${tag} station=${input.stationCode} date=${input.dateStr} count=${input.count} source=${input.fromCache ? 'cache' : 'inbound/query'}`,
+    `[inbound-index/pre]${tag} station=${input.stationCode} date=${input.dateStr} count=${input.count} source=${input.fromCache ? 'scan-cache' : 'inbound-export'}`,
   )
 }
 
@@ -376,38 +367,39 @@ export async function getOrFetchInboundWaybillNos(input: {
   | { ok: true; waybillNos: string[]; fromCache: boolean; routeInfoByNo?: Map<string, InboundRouteInfo> }
   | InboundWaybillFetchError
 > {
-  if (!input.forceRefresh) {
-    const cached = await loadInboundWaybillIndex(input.stationCode, input.dateStr)
-    // 空数组也是「有行」：曾在到件尚未入库时被写入 count=0，之后会永久短路真实 inbound。
-    // 仅非空缓存视为命中；空缓存一律现场重拉（真正无到件日会多打一次 inbound，可接受）。
-    if (cached && cached.length > 0) {
+  const today = inboundCacheToday()
+  // 还没结束的日期上午就会变，不能把半截缓存用一整天。已结束的日期含确认过的 0 条。
+  if (!input.forceRefresh && input.dateStr < today) {
+    const cached = await loadInboundScanCacheDay(input.stationCode, input.dateStr)
+    if (cached) {
+      const indexed = waybillIndexFromScanRows(cached)
       logInboundIndexPrefetch({
         label: input.label,
         stationCode: input.stationCode,
         dateStr: input.dateStr,
-        count: cached.length,
+        count: indexed.waybillNos.length,
         fromCache: true,
       })
-      // 缓存只存了 waybillNo 列表，没有 routeCode——命中缓存时拿不到未出仓单的路由码兜底。
-      return { ok: true, waybillNos: cached, fromCache: true }
+      return { ok: true, waybillNos: indexed.waybillNos, fromCache: true, routeInfoByNo: indexed.routeInfoByNo }
     }
   }
 
-  const inbound = await fetchInboundRecords({
-    token: input.token,
+  const stored = await fetchAndStoreInboundScanDays({
+    imileToken: input.token,
     stationCode: input.stationCode,
-    dateStr: input.dateStr,
-    label: input.label,
+    startDate: input.dateStr,
+    endDate: input.dateStr,
+    writeDates: [input.dateStr],
   })
-  if (!inbound.ok) return inbound
-  const waybillNos = extractWaybillNos(inbound.records)
-  const routeInfoByNo = extractInboundRouteInfo(inbound.records)
+  if (!stored.ok) return { ok: false, status: stored.status, message: stored.message }
 
+  const rows = (await loadInboundScanCacheDay(input.stationCode, input.dateStr)) ?? []
+  const indexed = waybillIndexFromScanRows(rows)
   if (input.persist !== false) {
     await saveInboundWaybillIndex({
       stationCode: input.stationCode,
       dataDate: input.dateStr,
-      waybillNos,
+      waybillNos: indexed.waybillNos,
     })
   }
 
@@ -415,11 +407,11 @@ export async function getOrFetchInboundWaybillNos(input: {
     label: input.label,
     stationCode: input.stationCode,
     dateStr: input.dateStr,
-    count: waybillNos.length,
+    count: indexed.waybillNos.length,
     fromCache: false,
   })
 
-  return { ok: true, waybillNos, fromCache: false, routeInfoByNo }
+  return { ok: true, waybillNos: indexed.waybillNos, fromCache: false, routeInfoByNo: indexed.routeInfoByNo }
 }
 
 export async function fetchSearchWaybillByNos(input: {

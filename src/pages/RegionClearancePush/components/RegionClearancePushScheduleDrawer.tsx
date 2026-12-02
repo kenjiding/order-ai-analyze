@@ -3,7 +3,7 @@ import dayjs from 'dayjs'
 import { Globe2, Plus, Save, Send, Settings, X } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { StationMultiSelect } from '../../../components/Layout/StationMultiSelect'
+import { StationSelect } from '../../../components/Layout/StationSelect'
 import { useGlobalFilterStore } from '../../../stores/globalFilterStore'
 import {
   fetchFeishuAppBotChats,
@@ -233,7 +233,7 @@ export function RegionClearancePushScheduleDrawer({ open, onClose, editingSchedu
             </div>
             <div className="flex flex-wrap items-start gap-2">
               <span className="mt-1.5 w-16 shrink-0 text-xs font-medium text-slate-500">站点选择</span>
-              <StationMultiSelect value={stationCodes} onChange={setStationCodes} disabled={saving} className="min-w-[320px] flex-1" />
+              <StationSelect multiple value={stationCodes} onChange={setStationCodes} disabled={saving} className="min-w-[320px] flex-1" />
             </div>
             <p className="text-xs text-slate-400">
               站点归属不做自动校验，请手动勾选该大区负责的站点；子维度数据按这里勾选的站点聚合。

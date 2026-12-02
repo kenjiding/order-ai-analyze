@@ -6,14 +6,11 @@
 import { eq } from 'drizzle-orm'
 import { getDb, schema } from '../db'
 import {
-  fetchInboundWaybillNos,
   getOrFetchInboundWaybillNos,
   getRegionNow,
   INBOUND_INDEX_ADELAIDE_TZ,
   INBOUND_INDEX_RETENTION_DAYS,
-  loadInboundWaybillIndex,
   purgeOldInboundWaybillIndex,
-  saveInboundWaybillIndex,
 } from './inboundWaybillIndex'
 import { resolveRegionTz, type AusTz } from './ausTimezone'
 import { envFirst, normalizeImileToken, readDefaultImileHubcode, sleep } from './shared'
@@ -129,27 +126,17 @@ async function prefetchYesterdayWave(token: string, targets: Map<string, IndexTa
   console.log(`${LABEL} 开始预取(昨天) targets=[${[...targets.values()].map((t) => `${t.stationCode}@${t.dateStr}`).join(',')}]`)
 
   for (const { stationCode, dateStr } of targets.values()) {
-    const existing = await loadInboundWaybillIndex(stationCode, dateStr)
-    if (existing) {
-      console.log(`${LABEL} 已有索引 station=${stationCode} date=${dateStr} count=${existing.length}，重新拉取覆盖`)
-    }
-
-    const inbound = await fetchInboundWaybillNos({
+    const inbound = await getOrFetchInboundWaybillNos({
       token,
       stationCode,
       dateStr,
-      label: `${LABEL} inbound/query`,
+      label: `${LABEL} 昨天覆盖`,
+      forceRefresh: true,
     })
     if (!inbound.ok) {
       console.error(`${LABEL} 预取失败 station=${stationCode} date=${dateStr}: ${inbound.message}`)
       continue
     }
-
-    await saveInboundWaybillIndex({
-      stationCode,
-      dataDate: dateStr,
-      waybillNos: inbound.waybillNos,
-    })
     console.log(`${LABEL} ✓ station=${stationCode} date=${dateStr} count=${inbound.waybillNos.length}`)
   }
 }

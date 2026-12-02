@@ -1,6 +1,6 @@
 import { getGlobalImileToken } from '../feishu/globalImileToken'
 import { localDateInTz, resolveRegionTz } from '../imile/ausTimezone'
-import { fetchInHubWaybillInventory } from '../imile/inHubWaybillInventory'
+import { fetchInHubWaybillInventoryRows } from '../imile/inHubWaybillInventory'
 import { normalizeImileToken } from '../imile/shared'
 import { computeDayRange } from './core/dayRange'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
@@ -8,7 +8,30 @@ import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } f
 export type LongTailParams = { stationCode: string; minDays: number; maxDays?: number }
 
 const FIELD_DESCRIPTIONS: Record<string, string> = {
-  waybillNo: '运单号——这个接口只返回去重后的运单号列表，要看司机/商家编码等明细，再拿这些单号调 centerWaybillQuery 查详情',
+  inboundDate: '入库时间',
+  waybillNo: '运单号',
+  stockStationName: '库存网点',
+  orderTypeDesc: '订单类型',
+  clientName: '商家',
+  clientCode: '商家编码',
+  deliveryStationName: '派件网点',
+  location: '库位编号',
+  scheduleDate: '预约派件日期',
+  stageDesc: '主阶段',
+  stageDetailDesc: '子阶段',
+  interceptDesc: '拦截状态',
+  firstCountryDate: '目的国RDC收件时间',
+  lastInventoryDate: '最后盘点扫描时间',
+  deliveryCount: '派件次数',
+  scheduleCount: '电联次数',
+  returnProcessMethodDesc: '退件处理方式',
+  lastScanStationName: '最新扫描网点',
+  lastScanTypeDesc: '最新扫描类型',
+  lastScanDate: '最新扫描时间',
+  lastUpdUserName: '最新操作员',
+  consigneeCity: '收件人城市',
+  consigneeAddress: '收件人地址',
+  consigneeZipCode: '收件人邮编',
 }
 
 /**
@@ -41,8 +64,8 @@ export const longTailCapability: CapabilityDefinition = {
   id: 'longTailOrders',
   description:
     '查询某站点在仓超过一定天数还没处理完的长尾单（按入库日期算天数），按天数区间查（比如">=15天"就是 minDays=15 不传 maxDays，' +
-    '"3到6天"就是 minDays=3、maxDays=6）。返回的只是去重后的运单号列表，要看司机/商家编码等明细，' +
-    '拿到运单号后再调 centerWaybillQuery 查详情。',
+    '"3到6天"就是 minDays=3、maxDays=6）。返回去重后的运单明细（入库时间/库位/订单类型/商家/派件网点/阶段/拦截状态/' +
+    '退件处理方式/最新扫描信息/收件人信息等），更细粒度的明细（如体积/重量/司机/NDR状态等）仍需调用 centerWaybillQuery。',
   glossary: {
     waybillNo: '运单号',
   },
@@ -77,13 +100,12 @@ export const longTailCapability: CapabilityDefinition = {
     const todayStr = localDateInTz(Date.now(), tz)
     const { start, end } = computeDayRange(todayStr, typedParams.minDays, typedParams.maxDays)
 
-    const result = await fetchInHubWaybillInventory(normalizeImileToken(token), { stationCode: typedParams.stationCode, start, end })
+    const result = await fetchInHubWaybillInventoryRows(normalizeImileToken(token), { stationCode: typedParams.stationCode, start, end })
     if (!result.ok) throw new Error(`长尾单查询${result.message}`)
 
     if (!result.data.length) {
       return { kind: 'computed', result: { kind: 'content', content: `站点 ${typedParams.stationCode} 在这个天数区间内没有长尾单。`, caveats: [] } }
     }
-    const rows = result.data.map((waybillNo) => ({ waybillNo }))
-    return { kind: 'dataset', rows, fieldDescriptions: FIELD_DESCRIPTIONS }
+    return { kind: 'dataset', rows: result.data, fieldDescriptions: FIELD_DESCRIPTIONS }
   },
 }

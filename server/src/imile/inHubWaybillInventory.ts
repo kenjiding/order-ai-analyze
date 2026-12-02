@@ -53,10 +53,10 @@ type FetchInHubWaybillNosParams = {
   label: string
 }
 
-async function fetchInHubWaybillNos(
+async function fetchInHubRecords(
   token: string,
   params: FetchInHubWaybillNosParams,
-): Promise<{ ok: true; data: string[] } | ApiError> {
+): Promise<{ ok: true; records: unknown[] } | ApiError> {
   const stationCode = params.stationCode.trim()
   if (!stationCode) {
     return { ok: false, status: 400, message: `${params.label}缺少站点编码` }
@@ -96,14 +96,91 @@ async function fetchInHubWaybillNos(
     }
   }
 
+  return { ok: true, records: pageResult.records }
+}
+
+async function fetchInHubWaybillNos(
+  token: string,
+  params: FetchInHubWaybillNosParams,
+): Promise<{ ok: true; data: string[] } | ApiError> {
+  const result = await fetchInHubRecords(token, params)
+  if (!result.ok) return result
+
   const waybillNos = new Set<string>()
-  for (const row of pageResult.records) {
+  for (const row of result.records) {
     if (!isRecord(row)) continue
     const waybillNo = typeof row.waybillNo === 'string' ? row.waybillNo.trim() : ''
     if (waybillNo) waybillNos.add(waybillNo)
   }
 
   return { ok: true, data: [...waybillNos] }
+}
+
+/** inHubWaybillInbentory 接口真实返回的字段（运单号去重后的完整明细，不止库内异常统计需要的 waybillNo） */
+const IN_HUB_WAYBILL_INVENTORY_FIELDS = [
+  'inboundDate',
+  'waybillNo',
+  'stockStationName',
+  'orderTypeDesc',
+  'clientName',
+  'clientCode',
+  'deliveryStationName',
+  'location',
+  'scheduleDate',
+  'stageDesc',
+  'stageDetailDesc',
+  'interceptDesc',
+  'firstCountryDate',
+  'lastInventoryDate',
+  'deliveryCount',
+  'scheduleCount',
+  'returnProcessMethodDesc',
+  'lastScanStationName',
+  'lastScanTypeDesc',
+  'lastScanDate',
+  'lastUpdUserName',
+  'consigneeCity',
+  'consigneeAddress',
+  'consigneeZipCode',
+] as const
+
+function toFieldString(raw: unknown): string {
+  return raw == null ? '' : String(raw).trim()
+}
+
+/** 纯函数，单测用：把接口原始行按 IN_HUB_WAYBILL_INVENTORY_FIELDS 投影成字符串字段、按 waybillNo 去重（保留先出现的一条） */
+export function projectInHubWaybillRows(records: unknown[]): Record<string, string>[] {
+  const byWaybillNo = new Map<string, Record<string, string>>()
+  for (const row of records) {
+    if (!isRecord(row)) continue
+    const waybillNo = toFieldString(row.waybillNo)
+    if (!waybillNo || byWaybillNo.has(waybillNo)) continue
+    const record: Record<string, string> = {}
+    for (const field of IN_HUB_WAYBILL_INVENTORY_FIELDS) record[field] = toFieldString(row[field])
+    byWaybillNo.set(waybillNo, record)
+  }
+  return [...byWaybillNo.values()]
+}
+
+/**
+ * 跟 fetchInHubWaybillInventory 查的是同一个接口、同一批数据，区别是保留全部明细字段而不是只取 waybillNo——
+ * 专供长尾单能力（longTailTool.ts）用，避免模型只拿到运单号就没法回答涉及其它字段的问题。
+ */
+export async function fetchInHubWaybillInventoryRows(
+  token: string,
+  params: { stationCode: string; start: string; end: string },
+): Promise<{ ok: true; data: Record<string, string>[] } | ApiError> {
+  const result = await fetchInHubRecords(token, {
+    stationCode: params.stationCode,
+    start: params.start,
+    end: params.end,
+    scanType: '',
+    stockReportType: 'allTotal',
+    ocCenterCode: 'S210206',
+    label: '库内异常订单查询',
+  })
+  if (!result.ok) return result
+  return { ok: true, data: projectInHubWaybillRows(result.records) }
 }
 
 /**

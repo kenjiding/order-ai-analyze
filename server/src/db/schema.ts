@@ -538,6 +538,26 @@ export const stationInboundWaybillIndex = pgTable(
   ],
 )
 
+/**
+ * 站点日到件扫描行缓存（导出表格落库，供区域地图、分拣效率、到件索引等按天复用）。
+ * 一行一天；records 是扫描行而不是运单号去重后的结果。
+ */
+export const stationInboundScanCache = pgTable(
+  'station_inbound_scan_cache',
+  {
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    /** 业务日期 YYYY-MM-DD（阿德莱德） */
+    dataDate: varchar('data_date', { length: 10 }).notNull(),
+    records: jsonb('records').notNull().default([]),
+    recordCount: integer('record_count').notNull().default(0),
+    fetchedAt: timestamp('fetched_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('station_inbound_scan_cache_station_date').on(table.stationCode, table.dataDate),
+  ],
+)
+
 /** 出勤工作时间记录：人员名单（按 regionCode 隔离，同州内姓名唯一；zktEmpCode 预留给后续 ZKT 考勤 API 关联匹配） */
 export const attendanceWorkers = pgTable(
   'attendance_workers',
@@ -735,6 +755,8 @@ export type ChaseDispatchSchedule = typeof chaseDispatchSchedules.$inferSelect
 export type NewChaseDispatchSchedule = typeof chaseDispatchSchedules.$inferInsert
 export type StationInboundWaybillIndex = typeof stationInboundWaybillIndex.$inferSelect
 export type NewStationInboundWaybillIndex = typeof stationInboundWaybillIndex.$inferInsert
+export type StationInboundScanCache = typeof stationInboundScanCache.$inferSelect
+export type NewStationInboundScanCache = typeof stationInboundScanCache.$inferInsert
 export type WorkOrderPushSchedule = typeof workOrderPushSchedules.$inferSelect
 export type NewWorkOrderPushSchedule = typeof workOrderPushSchedules.$inferInsert
 export type DispatchAlarmSchedule = typeof dispatchAlarmSchedules.$inferSelect

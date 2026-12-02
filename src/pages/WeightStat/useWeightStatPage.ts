@@ -26,9 +26,7 @@ function makeRangeId(min: number, max: number): string {
 export function useWeightStatPage() {
   const { t } = useTranslation('weightStat')
   const { imileToken } = useAppSettings()
-  const stations = useGlobalFilterStore((state) => state.stations)
   const initialStations = useGlobalFilterStore((state) => state.selectedStations)
-  const stationOptions = useMemo(() => stations.map((s) => ({ label: s.label, value: s.value })), [stations])
 
   const [stationCodes, setStationCodes] = useState<string[]>(initialStations)
   const [dateRange, setDateRange] = useState<[Dayjs, Dayjs] | null>([
@@ -165,7 +163,6 @@ export function useWeightStatPage() {
     canSubmit,
     stationCodes,
     setStationCodes,
-    stationOptions,
     exporting,
     canExport,
     handleExport,

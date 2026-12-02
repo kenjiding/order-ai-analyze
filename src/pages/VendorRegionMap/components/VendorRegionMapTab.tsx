@@ -28,7 +28,6 @@ type Props = {
 
 export function VendorRegionMapTab({ page }: Props) {
   const { t } = useTranslation('vendorRegionMap')
-  const { t: tc } = useTranslation('common')
 
   const { metric } = page
 
@@ -45,9 +44,13 @@ export function VendorRegionMapTab({ page }: Props) {
 
   // 日均单量按天单独拉取，难度表格和合并建议都要用同一份口径——提到这一层只请求一次，
   // 避免两个子组件各自重复拉一遍同样的按天数据
-  const { data: avgVolume } = useRouteDifficultyAverageVolume(
-    page.data?.meta.startDate ?? null,
-    page.data?.meta.endDate ?? null,
+  const difficultyEnd = page.data?.meta.endDate ?? null
+  const difficultyStart = difficultyEnd
+    ? dayjs(difficultyEnd).subtract(13, 'day').format('YYYY-MM-DD')
+    : null
+  const { data: avgVolume, exportProgress: avgExportProgress } = useRouteDifficultyAverageVolume(
+    difficultyStart,
+    difficultyEnd,
   )
 
   const [mergeParams, setMergeParams] = useState<RouteMergeParams>(DEFAULT_ROUTE_MERGE_PARAMS)
@@ -88,17 +91,6 @@ export function VendorRegionMapTab({ page }: Props) {
     [t],
   )
 
-  const datePresets = useMemo(
-    () => [
-      { label: tc('today'), value: [dayjs().startOf('day'), dayjs().endOf('day')] as [dayjs.Dayjs, dayjs.Dayjs] },
-      {
-        label: tc('last7Days'),
-        value: [dayjs().subtract(6, 'day').startOf('day'), dayjs().endOf('day')] as [dayjs.Dayjs, dayjs.Dayjs],
-      },
-    ],
-    [tc],
-  )
-
   return (
     <div className="space-y-5">
       <section className="admin-panel vrm-head">
@@ -106,20 +98,28 @@ export function VendorRegionMapTab({ page }: Props) {
           <div className="vrm-head__controls">
             <label className="vrm-field">
               <span className="vrm-field__label">{t('statDate')}</span>
-              <DatePicker.RangePicker
-                value={page.dateRange}
-                onChange={(values) => {
-                  if (values?.[0] && values[1]) page.setDateRange([values[0], values[1]])
+              <DatePicker
+                value={page.statDate}
+                onChange={(value) => {
+                  if (value) page.setStatDate(value.startOf('day'))
                 }}
                 format="YYYY-MM-DD"
                 inputReadOnly
                 allowClear={false}
-                presets={datePresets}
+                disabledDate={(current) => current.isAfter(dayjs().endOf('day'))}
               />
             </label>
             <Button type="primary" loading={page.loading} onClick={() => void page.query()}>
               {t('query')}
             </Button>
+            {page.exportProgress ? (
+              <span className="vrm-field__hint">
+                {t('exportProgress', {
+                  outCount: page.exportProgress.outCount,
+                  totalCount: page.exportProgress.totalCount,
+                })}
+              </span>
+            ) : null}
             <label className="vrm-field">
               <span className="vrm-field__label">{t('metric.label')}</span>
               <Segmented
@@ -214,6 +214,7 @@ export function VendorRegionMapTab({ page }: Props) {
         <VendorRegionMapCanvas
           data={page.data}
           loading={page.loading}
+          exportProgress={page.exportProgress}
           selectedSupplierKeys={page.selectedSupplierKeys}
           colorMap={page.vendorColorMap}
           metric={metric}
@@ -221,7 +222,7 @@ export function VendorRegionMapTab({ page }: Props) {
         />
       </section>
 
-      <VendorRouteDifficultyTab page={page} avgVolume={avgVolume} />
+      <VendorRouteDifficultyTab page={page} avgVolume={avgVolume} exportProgress={avgExportProgress} />
 
       <VendorRouteMergeTab
         page={page}

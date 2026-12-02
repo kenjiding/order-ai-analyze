@@ -24,6 +24,7 @@ import { fetchPriorityClientCodes } from '../priorityClientCodesApi'
 import { parseFleetRouteCodes } from '../fleetRouteCodeParse'
 import { parseFleetScanFiles } from '../fleetScanParse'
 import { readPendingBoxStations, writePendingBoxStations } from '../pendingBoxStationsSettings'
+import { StationSelect } from '../../../components/Layout/StationSelect'
 import { useGlobalFilterStore } from '../../../stores/globalFilterStore'
 import { fetchDeliveryWeatherLarkMd, fetchFeishuAppBotChats, summarizeFeishuTestFailure } from '../feishuWebhookTestApi'
 import { WEATHER_LOCATION_PRESETS } from '../weatherLocations'
@@ -81,7 +82,6 @@ export function FleetSupplierPushTab() {
   const [priorityClientCodes, setPriorityClientCodes] = useState<Set<string>>(new Set())
 
   const stations = useGlobalFilterStore((s) => s.stations)
-  const stationsLoading = useGlobalFilterStore((s) => s.stationsLoading)
   const [pendingBoxOpen, setPendingBoxOpen] = useState(false)
   const [pendingBoxLoading, setPendingBoxLoading] = useState(false)
   // 默认「待分箱数据」，与改版前的行为一致
@@ -651,15 +651,14 @@ export function FleetSupplierPushTab() {
                   <div className="mb-1.5 text-xs font-semibold text-[var(--admin-muted)]">
                     {t('fleetTab.pendingBoxStationsLabel')}
                   </div>
-                  <Select
-                    mode="multiple"
+                  <StationSelect
+                    multiple
+                    showIcon={false}
+                    allowClear
                     value={effectivePendingBoxStations}
                     onChange={setPendingBoxStations}
-                    loading={stationsLoading}
                     placeholder={t('fleetTab.pendingBoxStationsPlaceholder')}
                     className="!w-full"
-                    options={stations.map((s) => ({ label: s.label, value: s.value }))}
-                    allowClear
                   />
                 </div>
                 <Button

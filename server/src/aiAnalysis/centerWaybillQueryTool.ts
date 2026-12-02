@@ -5,6 +5,14 @@ import { getGlobalImileToken } from '../feishu/globalImileToken'
 import { iMileStrToMs, localDateTimeInTz, resolveRegionTz, type AusTz } from '../imile/ausTimezone'
 import { computeBefore11ThresholdMs, isBefore11Exit } from '../imile/before11Exit'
 import { queryImileInboundScansExport } from '../imile/inbound'
+import {
+  inboundCacheToday,
+  enumerateDates,
+  fetchAndStoreInboundScanDays,
+  loadInboundScanCacheDays,
+  loadInboundScanExportRecords,
+  missingInboundScanDates,
+} from '../imile/inboundScanCache'
 import { loadPriorityClientCodes } from '../priorityClients'
 import {
   BIZ_TYPE,
@@ -23,9 +31,7 @@ import { normalizeImileToken, runWithImileHubcode, sleep } from '../imile/shared
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
 import { createShortTermCache } from './core/shortTermCache'
 
-/** 按时间范围查到件扫描记录拿运单号——同一用户短时间内问到同一个日期范围直接复用 */
-const inboundScanByDateRangeCache = createShortTermCache<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string> }>()
-/** 给一批运单号补入站时间——同一用户短时间内问到同一组运单号直接复用 */
+/** 给一批运单号补入站时间——同一用户短时间内问到同一组运单号直接复用。按单号查对不上站点+日期缓存，不读那份库。 */
 const inboundScanByWaybillNosCache = createShortTermCache<Map<string, string>>()
 
 export type CenterWaybillQueryParams =
@@ -59,38 +65,47 @@ export function buildScanDateLookup(records: Record<string, string>[]): Map<stri
   return lookup
 }
 
-/** 没有具体运单号、只给了时间范围：先查到件扫描记录拿原始运单号+入站时间，再交给后面的中心运单查询取详情。
- * 同一用户短时间内问同一个日期范围（哪怕是不同轮提问各自把"今天"换算出同一个绝对日期）直接复用，不重新查一遍。 */
+/** 没有具体运单号、只给了时间范围：按站点+日期读到件扫描缓存，缺的天（含当天）再导出并写入。 */
 async function resolveFromDateRange(
   params: { startDate: string; endDate: string; stationCode: string },
   userId: string,
   reportSubProgress?: (label: string) => Promise<void>,
-): Promise<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string> }> {
-  // stationCode 必须在缓存键里——到件扫描记录是按单个站点查的，同一时间范围换个站点结果完全不同
-  const cacheKey = `${userId}::${params.stationCode}::${params.startDate}::${params.endDate}`
-  const cached = inboundScanByDateRangeCache.get(cacheKey)
-  if (cached) {
-    await reportSubProgress?.(`命中缓存，直接复用时间范围（${params.startDate} ~ ${params.endDate}）内的 ${cached.waybillNos.length} 个运单号，不重新查到件扫描记录`)
-    return cached
-  }
+  /** 协作式暂停标志：这一步本身是个可能耗时很久的导出轮询，必须跟后面的批量详情查询一样能被暂停，
+   * 不能让用户点了暂停还是只能干等到轮询超时 */
+  checkPauseRequested?: () => Promise<boolean>,
+): Promise<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string>; paused?: boolean }> {
+  if (await checkPauseRequested?.()) return { waybillNos: [], scanDateByWaybillNo: new Map(), paused: true }
 
-  await reportSubProgress?.(`没有具体运单号，正在按时间范围（${params.startDate} ~ ${params.endDate}）查到件扫描记录获取运单号…`)
   const token = await getGlobalImileToken(userId)
   if (!token) throw new Error('还没有配置 iMile token，请先在"系统设置"里配置好之后再试')
 
-  const inboundResult = await queryImileInboundScansExport({
-    imileToken: normalizeImileToken(token),
-    startTime: `${params.startDate} 00:00:00`,
-    endTime: `${params.endDate} 23:59:59`,
-    onStep: reportSubProgress,
-  })
-  if (!inboundResult.ok) throw new Error(`到件扫描查询${inboundResult.message}`)
+  const dates = enumerateDates(params.startDate, params.endDate)
+  const cached = await loadInboundScanCacheDays(params.stationCode, dates)
+  const missing = missingInboundScanDates({ dates, cached, today: inboundCacheToday() })
+  if (missing.length === 0) {
+    await reportSubProgress?.(`命中到件缓存，直接复用 ${params.startDate} ~ ${params.endDate} 的扫描记录`)
+  } else {
+    await reportSubProgress?.(`没有具体运单号，正在按时间范围（${missing[0]} ~ ${missing[missing.length - 1]}）查到件扫描记录获取运单号…`)
+    const stored = await fetchAndStoreInboundScanDays({
+      imileToken: normalizeImileToken(token),
+      stationCode: params.stationCode,
+      startDate: missing[0]!,
+      endDate: missing[missing.length - 1]!,
+      writeDates: missing,
+      onStep: reportSubProgress,
+      shouldAbort: checkPauseRequested,
+    })
+    if (!stored.ok) {
+      if (stored.status === POLL_ABORTED_STATUS) return { waybillNos: [], scanDateByWaybillNo: new Map(), paused: true }
+      throw new Error(`到件扫描查询${stored.message}`)
+    }
+  }
 
-  const waybillNos = extractUniqueWaybillNosFromInboundRecords(inboundResult.records)
+  const records = await loadInboundScanExportRecords(params.stationCode, dates)
+  if (!records) throw new Error('到件缓存写入后仍缺日期')
+  const waybillNos = extractUniqueWaybillNosFromInboundRecords(records)
   await reportSubProgress?.(`拿到 ${waybillNos.length} 个运单号，开始查询运单详情…`)
-  const resolved = { waybillNos, scanDateByWaybillNo: buildScanDateLookup(inboundResult.records) }
-  inboundScanByDateRangeCache.set(cacheKey, resolved)
-  return resolved
+  return { waybillNos, scanDateByWaybillNo: buildScanDateLookup(records) }
 }
 
 /** 用户直接给了运单号：单独查一次这些号的到件扫描记录，只为了拿入站时间（2D/3D 要用），查不到就留空 */
@@ -300,7 +315,8 @@ async function fetchCenterWaybillRows(
     waybillNos = typedParams.waybillNos
     scanDateByWaybillNo = new Map()
   } else {
-    const resolved = await resolveFromDateRange(typedParams, userId, reportSubProgress)
+    const resolved = await resolveFromDateRange(typedParams, userId, reportSubProgress, checkPauseRequested)
+    if (resolved.paused) return { rows: [], requestedWaybillNos: [], paused: true }
     waybillNos = resolved.waybillNos
     scanDateByWaybillNo = resolved.scanDateByWaybillNo
   }
@@ -363,6 +379,7 @@ async function fetchCenterWaybillRows(
 
 export const centerWaybillQueryCapability: CapabilityDefinition = {
   id: 'centerWaybillQuery',
+  summary: '查询运单的详细信息',
   description:
     '查询运单的详细信息，包括：当前派件司机、司机所属承运供应商；最新扫描/派件网点（可用来判断这个单' +
     '现在在哪个站点）；配送状态、完结状态、退件状态、拦截状态、NDR状态；下单/收件/派件/签收等时间线；' +

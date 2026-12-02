@@ -1,6 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { waybillIndexFromScanRows, type InboundScanCacheRow } from './inboundScanCache'
 import { buildDispatchWaybillRecord } from './inboundWaybillIndex'
+
+test('从字段缓存还原运单号和路由码', () => {
+  const indexed = waybillIndexFromScanRows([
+    { waybillNo: 'WB1', routeCode: 'R1', clientCode: 'C1' } as InboundScanCacheRow,
+    { waybillNo: 'WB1', routeCode: 'later', clientCode: 'later' } as InboundScanCacheRow,
+  ])
+  assert.deepEqual(indexed.waybillNos, ['WB1'])
+  assert.deepEqual(indexed.routeInfoByNo.get('WB1'), { routeCode: 'R1', clientCode: 'C1' })
+})
 
 test('三报表拼字段：OFD 给 deliveryTime/承运商，delivered/query 优先给 signDate，problem/search 给问题件', () => {
   const row = buildDispatchWaybillRecord(

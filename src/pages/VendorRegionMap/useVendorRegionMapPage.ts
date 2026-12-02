@@ -11,12 +11,10 @@ import { type MapMetric, type VendorRegionMapResult } from './vendorRegionMapTyp
 export function useVendorRegionMapPage() {
   const { imileToken } = useAppSettings()
   // 默认当天，进页面不自动拉取，等用户点「查询」
-  const [dateRange, setDateRange] = useState<[Dayjs, Dayjs]>([
-    dayjs().startOf('day'),
-    dayjs().endOf('day'),
-  ])
+  const [statDate, setStatDate] = useState<Dayjs>(() => dayjs().startOf('day'))
   const [data, setData] = useState<VendorRegionMapResult | null>(null)
   const [loading, setLoading] = useState(false)
+  const [exportProgress, setExportProgress] = useState<{ outCount: number; totalCount: number } | null>(null)
   const [error, setError] = useState('')
   const [selectedSupplierKeys, setSelectedSupplierKeys] = useState<string[]>([])
   const [metric, setMetric] = useState<MapMetric>('count')
@@ -30,13 +28,14 @@ export function useVendorRegionMapPage() {
       return
     }
     setLoading(true)
+    setExportProgress(null)
     setError('')
     try {
-      const result = await fetchVendorRegionMap({
-        imileToken: token,
-        startDate: dateRange[0].format('YYYY-MM-DD'),
-        endDate: dateRange[1].format('YYYY-MM-DD'),
-      })
+      const day = statDate.format('YYYY-MM-DD')
+      const result = await fetchVendorRegionMap(
+        { imileToken: token, startDate: day, endDate: day },
+        setExportProgress,
+      )
       setData(result)
       setSelectedSupplierKeys(result.vendors.map((vendor) => vendor.supplierKey))
       if (result.meta.matchedPackages === 0) {
@@ -49,8 +48,9 @@ export function useVendorRegionMapPage() {
       showToast(message, 'error')
     } finally {
       setLoading(false)
+      setExportProgress(null)
     }
-  }, [dateRange, imileToken])
+  }, [statDate, imileToken])
 
   const allSupplierKeys = useMemo(
     () => (data?.vendors ?? []).map((vendor) => vendor.supplierKey),
@@ -83,8 +83,9 @@ export function useVendorRegionMapPage() {
   )
 
   return {
-    dateRange,
-    setDateRange,
+    statDate,
+    setStatDate,
+    exportProgress,
     metric,
     setMetric,
     data,

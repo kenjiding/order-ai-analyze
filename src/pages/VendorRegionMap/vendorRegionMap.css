@@ -711,6 +711,12 @@
   animation: vrm-track-slide 1.5s ease-in-out infinite;
 }
 
+.vrm-map-loading__fill--determinate {
+  animation: none;
+  background: var(--vrm-accent);
+  transition: width 0.35s ease;
+}
+
 @keyframes vrm-radar-pulse {
   0% {
     transform: scale(0.72);

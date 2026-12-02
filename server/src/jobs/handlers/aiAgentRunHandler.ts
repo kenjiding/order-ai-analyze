@@ -2,6 +2,7 @@ import { appendMessage } from '../../aiAnalysis/conversationRepository'
 import { createEventEmitter } from '../../aiAnalysis/agentRunEvents'
 import { runAgentOrchestrator, type AgentRunArtifact } from '../../aiAnalysis/core/orchestrator'
 import type { CollectedCapabilityResult } from '../../aiAnalysis/core/capability'
+import { deriveMessageMetadata } from '../../aiAnalysis/messageMetadata'
 import type { ChatMessage } from '../../aiAnalysis/types'
 import type { JobHandler } from '../types'
 
@@ -53,7 +54,9 @@ export const aiAgentRunHandler: JobHandler = {
     const isSuperAdmin = Boolean(payload.isSuperAdmin)
     const emit = createEventEmitter(ctx.reportProgress)
 
-    /** 不管哪种终态，都把"这一轮最终展示给用户的文案"原子 append 回对话历史，下一轮追问才能带上它 */
+    /** 不管哪种终态，都把"这一轮最终展示给用户的文案"原子 append 回对话历史，下一轮追问才能带上它；
+     * 同时把这一轮用过的能力/数据集字段作为结构化溯源一起存下来，避免下一轮追问"数据哪来的"时
+     * 模型手头没有任何依据、答出跟上一轮脱节的内容 */
     const finish = async (artifact: AgentRunArtifact) => {
       if (payload.conversationId) {
         const text =
@@ -64,7 +67,9 @@ export const aiAgentRunHandler: JobHandler = {
               : artifact.status === 'paused'
                 ? artifact.summary
                 : artifact.message
-        await appendMessage(payload.conversationId, { role: 'assistant', content: text })
+        const collectedForMeta = artifact.status === 'done' ? artifact.results : artifact.status === 'paused' ? artifact.collected : []
+        const metadata = deriveMessageMetadata(collectedForMeta)
+        await appendMessage(payload.conversationId, { role: 'assistant', content: text, metadata })
       }
       return { artifactPayload: artifact }
     }

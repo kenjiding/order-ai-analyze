@@ -5,11 +5,13 @@ import { getDb } from '../db'
 import { efficiencyAttendanceDailyRecords } from '../db/schema'
 import { queryImileBoxAssignedList } from '../imile/boxAssignedList'
 import { analyzeCancelScan } from '../imile/cancelScanAnalysis'
+import { checkInboundScanExportJobStatus, resolveInboundExportStationCode } from '../imile/inbound'
 import {
-  checkInboundScanExportJobStatus,
-  createInboundScanExportJob,
-  finishInboundScanExportJob,
-} from '../imile/inbound'
+  beginInboundScanExport,
+  commitInboundScanExport,
+  enumerateDates,
+  loadInboundScanExportRecords,
+} from '../imile/inboundScanCache'
 import { queryZktDepartmentTree } from '../zkt/departmentTree'
 import { queryZktTimeCardReport } from '../zkt/timeCardReport'
 import { readImileTokenFromRequest } from './imileAuth'
@@ -296,16 +298,26 @@ scannerEfficiencyRouter.post('/inbound-scan-export/start', async (req: Request, 
       return
     }
 
-    const created = await createInboundScanExportJob({
-      imileToken: token,
-      startTime: `${startDate} 00:00:00`,
-      endTime: `${endDate} 23:59:59`,
-    })
-    if (!created.ok) {
-      res.status(502).json({ error: created.message, status: created.status, rawText: created.rawText })
+    const stationCode = resolveInboundExportStationCode()
+    const dates = enumerateDates(startDate, endDate)
+    const begun = await beginInboundScanExport({ imileToken: token, stationCode, dates })
+    if (!begun.ok) {
+      res.status(502).json({ error: begun.message, status: begun.status, rawText: begun.rawText })
       return
     }
-    res.json({ jobId: created.jobId, userCode: created.userCode })
+    if (begun.mode === 'cached') {
+      const records = (await loadInboundScanExportRecords(stationCode, dates)) ?? []
+      res.json({ cached: true, records, meta: { fetched: records.length } })
+      return
+    }
+    res.json({
+      cached: false,
+      jobId: begun.jobId,
+      userCode: begun.userCode,
+      stationCode,
+      exportStart: begun.exportStart,
+      exportEnd: begun.exportEnd,
+    })
   } catch (e) {
     res.status(500).json({ error: (e as Error).message || '到件扫描导出任务创建失败' })
   }
@@ -344,25 +356,45 @@ scannerEfficiencyRouter.post('/inbound-scan-export/status', async (req: Request,
 
 scannerEfficiencyRouter.post('/inbound-scan-export/finish', async (req: Request, res: Response) => {
   try {
-    const body = readJson<{ imileToken?: string; outFilePath?: string }>(req)
+    const body = readJson<{
+      imileToken?: string
+      outFilePath?: string
+      stationCode?: string
+      exportStart?: string
+      exportEnd?: string
+      startDate?: string
+      endDate?: string
+    }>(req)
     const token = readImileTokenFromRequest(req, body.imileToken)
     const outFilePath = String(body.outFilePath ?? '').trim()
+    const stationCode = String(body.stationCode ?? '').trim()
+    const exportStart = parseDateKey(body.exportStart)
+    const exportEnd = parseDateKey(body.exportEnd)
+    const startDate = parseDateKey(body.startDate)
+    const endDate = parseDateKey(body.endDate)
 
     if (!token) {
       res.status(400).json({ error: '缺少 imileToken，请在全局设置中配置' })
       return
     }
-    if (!outFilePath) {
-      res.status(400).json({ error: '缺少 outFilePath' })
+    if (!outFilePath || !stationCode || !exportStart || !exportEnd || !startDate || !endDate) {
+      res.status(400).json({ error: '缺少导出结果参数' })
       return
     }
 
-    const finished = await finishInboundScanExportJob({ imileToken: token, outFilePath })
-    if (!finished.ok) {
-      res.status(502).json({ error: finished.message, status: finished.status, rawText: finished.rawText })
+    const committed = await commitInboundScanExport({
+      imileToken: token,
+      stationCode,
+      outFilePath,
+      exportStart,
+      exportEnd,
+    })
+    if (!committed.ok) {
+      res.status(502).json({ error: committed.message, status: committed.status, rawText: committed.rawText })
       return
     }
-    res.json({ records: finished.records, meta: { fetched: finished.records.length } })
+    const records = (await loadInboundScanExportRecords(stationCode, enumerateDates(startDate, endDate))) ?? []
+    res.json({ records, meta: { fetched: records.length }, skipped: committed.skipped })
   } catch (e) {
     res.status(500).json({ error: (e as Error).message || '到件扫描导出文件下载失败' })
   }

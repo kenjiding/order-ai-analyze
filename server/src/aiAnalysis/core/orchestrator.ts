@@ -6,6 +6,8 @@ import { listCapabilities } from '../toolRegistry'
 import type { ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY } from './businessGlossary'
 import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
+import { resolveDatasetColumnRefs } from './datasetColumnRef'
+import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
 import { buildCapabilityTool } from './schemaBuilder'
 import { createShortTermCache } from './shortTermCache'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow, wrapUntrustedData } from './trustBoundary'
@@ -130,6 +132,32 @@ export type OrchestratorDecision =
   | { action: 'direct_reply'; toolCallId: string; reply: string }
   | { action: 'clarify'; question: string }
 
+export type FieldGapCandidate = { field: string; capabilityId: string; description: string }
+/** 上一步 analyze_dataset 发现当前数据集缺某些字段时记下的缺口——覆盖式更新，以"最近一次失败"为准，
+ * 不累加历史缺口；只在模型想 finish_answer 时否决，绝不代替模型自动执行链式调用 */
+export type PendingFieldGap = { missingFields: string[]; candidates: FieldGapCandidate[] }
+
+function candidateCapabilityIds(gap: PendingFieldGap): Set<string> {
+  return new Set(gap.candidates.map((c) => c.capabilityId))
+}
+
+/**
+ * 纯函数，单测用：有未解决的字段缺口时，拒绝模型直接 finish_answer——模型必须自己判断候选能力是否
+ * 真的相关后去链式调用，或者老实承认回答不了（ask_user/report_unsupported），不能静默给结论。
+ */
+export function evaluateFieldGapVeto(
+  gap: PendingFieldGap | undefined,
+  decision: OrchestratorDecision,
+): { veto: true; message: string } | { veto: false } {
+  if (!gap || decision.action !== 'finish_answer') return { veto: false }
+  const hint = gap.candidates.length
+    ? `目录里以下能力声明了这些字段：${gap.candidates.map((c) => `${c.capabilityId}（字段 ${c.field}：${c.description}）`).join('；')}。` +
+      '如果这些含义跟当前问题相关，判断相关的那个候选是否真的能回答这个问题，先链式调用它补数据，再用 analyze_dataset 重新分析；' +
+      '如果含义不匹配（同名字段不代表同一回事）或都不相关，调用 ask_user 或 report_unsupported 说明无法在当前数据基础上回答，不能直接给出结论。'
+    : '目录里没有任何已注册能力声明这些字段，必须调用 ask_user 或 report_unsupported，不能直接给出结论。'
+  return { veto: true, message: `上一步分析发现数据集缺少字段 [${gap.missingFields.join('、')}]，${hint}` }
+}
+
 function safeParseArgs(raw: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(raw)
@@ -246,6 +274,11 @@ function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): st
       '这个能力底层的到件扫描查询接口是按单个站点查的，站点传错或不传，接口不会报错，而是悄悄返回另一个站点的数据，' +
       '绝对不能在不确定站点编码的情况下先猜一个值就调用。',
     '11) ' + UNTRUSTED_DATA_RULE,
+    '12) 如果要把某个已登记数据集（datasetId）里的某一列整列，当作另一个能力调用的某个数组型参数（比如要按' +
+      '当前这批记录的某个标识字段去精确查另一个能力的详情，而不是另外猜一个范围参数去查，避免查出不对应的另一批数据）：' +
+      '不要自己把这一列的值抄一遍写进参数——这批行从没进过你的上下文，你也看不全、抄多少都可能不准。改成把那个参数的值' +
+      '写成 {"$datasetColumn": {"datasetId": "<之前的datasetId>", "field": "<数据集里的字段名>"}}，系统会在服务端' +
+      '直接用那一列的真实值替换，不经过你手抄。只有确实需要"把两个数据集按某个字段对齐"时才用这个，普通参数照常直接填值。',
   ].join('\n\n')
 }
 
@@ -286,6 +319,8 @@ export async function runAgentOrchestrator(
   const capabilities = await listCapabilities()
   const capabilityById = new Map(capabilities.map((c) => [c.id, c]))
   const capabilityIds = new Set(capabilityById.keys())
+  const fieldIndex = buildFieldIndex(capabilities)
+  let pendingFieldGap: PendingFieldGap | undefined
 
   /** 本轮已经调用过的「能力+参数」/「analyze_dataset 的 datasetId+问题」签名——防止模型反复重复调用同一件事，
    * 耗光 MAX_ITERATIONS 预算（见仓库规则 6）却一直没进展 */
@@ -348,8 +383,14 @@ export async function runAgentOrchestrator(
     if (decision.action === 'report_unsupported') return { status: 'unsupported', message: buildUnsupportedMessage(decision.reason, capabilities) }
     if (decision.action === 'direct_reply') return { status: 'done', report: decision.reply, results: [] }
     if (decision.action === 'finish_answer') {
-      const report = await composeFinalReport(collected, lastUserQuestion(messages))
-      return { status: 'done', report, results: collected }
+      const veto = evaluateFieldGapVeto(pendingFieldGap, decision)
+      if (!veto.veto) {
+        const report = await composeFinalReport(collected, lastUserQuestion(messages))
+        return { status: 'done', report, results: collected }
+      }
+      if (message) conversation.push(message as ChatCompletionMessageParam)
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: veto.message }) })
+      continue
     }
 
     // 还要继续：把大脑这轮的 assistant 消息（含 tool_calls）原样放回对话，紧跟一条 tool 结果消息
@@ -370,7 +411,22 @@ export async function runAgentOrchestrator(
       calledSignatures.add(analyzeSignature)
       await emit(`正在分析数据（${decision.question}）…`)
       const analyzed = await analyzeDataset(decision.datasetId, decision.question, emit)
-      if (analyzed.ok) collected.push({ capabilityId: 'analyzeDataset', glossary: {}, result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] } })
+      if (analyzed.ok) {
+        const analyzedFields = Object.keys(describeDataset(decision.datasetId)?.fieldDescriptions ?? {})
+        collected.push({
+          capabilityId: 'analyzeDataset',
+          glossary: {},
+          result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] },
+          datasetId: decision.datasetId,
+          fields: analyzedFields,
+        })
+        pendingFieldGap = undefined // 这次分析没缺字段，说明换了个角度能回答，之前的缺口不再构成阻碍
+      } else if (analyzed.missingFields?.length) {
+        const candidates = analyzed.missingFields.flatMap((field) =>
+          findCapabilitiesForField(fieldIndex, field).map((entry) => ({ field, capabilityId: entry.capabilityId, description: entry.description })),
+        )
+        pendingFieldGap = { missingFields: analyzed.missingFields, candidates } // 覆盖式更新，以最近一次失败为准
+      }
       const toolResultContent = analyzed.ok ? { ok: true, result: analyzed.result } : { ok: false, error: analyzed.error }
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(toolResultContent) })
       continue
@@ -382,8 +438,16 @@ export async function runAgentOrchestrator(
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: '未知能力' }) })
       continue
     }
+    // 模型调用了缺口候选名单里的某个能力，认定它在链式调用补数据；调用候选名单之外的能力不解除缺口——
+    // 避免"随便调一个不相关的能力"被误判成已经处理了缺口
+    if (pendingFieldGap && candidateCapabilityIds(pendingFieldGap).has(decision.capabilityId)) pendingFieldGap = undefined
+    const resolvedArgs = resolveDatasetColumnRefs(decision.rawArgs as Record<string, unknown>)
+    if (!resolvedArgs.ok) {
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: resolvedArgs.error }) })
+      continue
+    }
     const candidates = await loadCandidatesCached(capability)
-    const validated = capability.validateParams(decision.rawArgs, candidates)
+    const validated = capability.validateParams(resolvedArgs.args, candidates)
     if (!validated.ok) {
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: validated.error }) })
       continue
@@ -401,10 +465,10 @@ export async function runAgentOrchestrator(
     const cachedFetch = capabilityResultCache.get(cacheKey)
     let fetched: CapabilityResult
     if (cachedFetch) {
-      await emit(`命中缓存，直接复用"${capability.description}"的结果…`)
+      await emit(`命中缓存，直接复用"${capability.summary ?? capability.description}"的结果…`)
       fetched = cachedFetch
     } else {
-      await emit(`正在使用能力：${capability.description}`)
+      await emit(`正在使用能力：${capability.summary ?? capability.description}`)
       fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
       if (fetched.kind !== 'paused') capabilityResultCache.set(cacheKey, fetched)
     }
@@ -433,6 +497,8 @@ export async function runAgentOrchestrator(
         capabilityId: capability.id,
         glossary: capability.glossary,
         result: { kind: 'content', content: JSON.stringify(sanitizedSampleRows), caveats },
+        datasetId,
+        fields: Object.keys(description?.fieldDescriptions ?? {}),
       })
       conversation.push({
         role: 'tool',

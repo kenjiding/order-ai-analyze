@@ -13,12 +13,23 @@ async function readHttpError(res: Response, text: string): Promise<string> {
   return text || `HTTP ${res.status}`
 }
 
-/** 到件扫描导出任务：整段时间范围一次建任务（第一步），返回 jobId/userCode 供轮询用 */
+export type StartInboundScanExportResult =
+  | { cached: true; records: Record<string, string>[]; meta: { fetched: number } }
+  | {
+      cached: false
+      jobId: string
+      userCode: string
+      stationCode: string
+      exportStart: string
+      exportEnd: string
+    }
+
+/** 到件扫描：历史日命中缓存时直接返回记录；否则建导出任务，返回 jobId/userCode 供轮询用 */
 export async function startInboundScanExport(payload: {
   imileToken: string
   startDate: string
   endDate: string
-}): Promise<{ jobId: string; userCode: string }> {
+}): Promise<StartInboundScanExportResult> {
   const res = await backendFetch('/api/scanner-efficiency/inbound-scan-export/start', {
     method: 'POST',
     headers: JSON_HEADERS,
@@ -26,7 +37,7 @@ export async function startInboundScanExport(payload: {
   })
   const text = await res.text()
   if (!res.ok) throw new Error(await readHttpError(res, text))
-  return JSON.parse(text) as { jobId: string; userCode: string }
+  return JSON.parse(text) as StartInboundScanExportResult
 }
 
 export type InboundScanExportStatus =
@@ -59,6 +70,11 @@ export type FinishInboundScanExportResult = {
 export async function finishInboundScanExport(payload: {
   imileToken: string
   outFilePath: string
+  stationCode: string
+  exportStart: string
+  exportEnd: string
+  startDate: string
+  endDate: string
 }): Promise<FinishInboundScanExportResult> {
   const res = await backendFetch('/api/scanner-efficiency/inbound-scan-export/finish', {
     method: 'POST',

@@ -247,6 +247,23 @@ export async function downloadImileExportColumn(downloadUrl: string, columnHeade
   return values
 }
 
+/** ExcelJS 用序列号直接换 epoch，单元格上的挂钟时间落在 Date 的 UTC 分量上。 */
+export function formatExportCellDate(raw: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${raw.getUTCFullYear()}-${pad(raw.getUTCMonth() + 1)}-${pad(raw.getUTCDate())} ${pad(raw.getUTCHours())}:${pad(raw.getUTCMinutes())}:${pad(raw.getUTCSeconds())}`
+}
+
+function exportCellText(raw: unknown): string {
+  if (raw == null) return ''
+  if (raw instanceof Date && !Number.isNaN(raw.getTime())) return formatExportCellDate(raw)
+  if (typeof raw === 'object') {
+    const obj = raw as { text?: unknown; result?: unknown }
+    if (obj.result != null) return exportCellText(obj.result)
+    if (obj.text != null) return String(obj.text).trim()
+  }
+  return String(raw).trim()
+}
+
 /** 下载导出的 xlsx，按表头文本取多列，返回逐行记录（columnHeaderMap：表头文本 → 输出字段名）。 */
 export async function downloadImileExportRows(
   downloadUrl: string,
@@ -272,8 +289,7 @@ export async function downloadImileExportRows(
     if (rowNumber === 1) return
     const record: Record<string, string> = {}
     for (const [field, colIndex] of Object.entries(colIndexByField)) {
-      const raw = row.getCell(colIndex).value
-      record[field] = raw == null ? '' : String(raw).trim()
+      record[field] = exportCellText(row.getCell(colIndex).value)
     }
     rows.push(record)
   })

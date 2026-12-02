@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAppSettings } from '../../context/AppSettingsContext'
-import { fetchVendorVolumeTrend } from './vendorRegionMapApi'
+import { fetchVendorVolumeTrend, type ExportProgress } from './vendorRegionMapApi'
 import { computeTrendView } from './vendorRegionMapTypes'
 
 /**
@@ -19,11 +19,12 @@ export type RouteDifficultyAverageVolume = {
   routeAvg: Map<string, number>
 }
 
-/** 路由难度的「平均单量」需要按天数据，而区域地图主查询是整段一次性拉取——这里按同一日期区间单独再拉一次按天数据 */
+/** 路由难度的日均单量按所选日往前 14 天（含当天）从到件缓存取，不跟地图的单日查询绑死 */
 export function useRouteDifficultyAverageVolume(startDate: string | null, endDate: string | null) {
   const { imileToken } = useAppSettings()
   const [data, setData] = useState<RouteDifficultyAverageVolume | null>(null)
   const [loading, setLoading] = useState(false)
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null)
   const [error, setError] = useState('')
   const cancelledRef = useRef(false)
 
@@ -32,9 +33,10 @@ export function useRouteDifficultyAverageVolume(startDate: string | null, endDat
     if (!startDate || !endDate || !token) return
     cancelledRef.current = false
     setLoading(true)
+    setExportProgress(null)
     setError('')
     try {
-      const raw = await fetchVendorVolumeTrend({ imileToken: token, startDate, endDate })
+      const raw = await fetchVendorVolumeTrend({ imileToken: token, startDate, endDate }, setExportProgress)
       if (cancelledRef.current) return
       const view = computeTrendView({ raw, dirtyThreshold: AVG_VOLUME_DIRTY_THRESHOLD, granularity: 'day' })
       const supplierAvg = new Map(view.suppliers.map((supplier) => [supplier.supplierKey, supplier.dailyAvg]))
@@ -55,7 +57,10 @@ export function useRouteDifficultyAverageVolume(startDate: string | null, endDat
       setError(err instanceof Error ? err.message : '平均单量计算失败')
       setData(null)
     } finally {
-      if (!cancelledRef.current) setLoading(false)
+      if (!cancelledRef.current) {
+        setLoading(false)
+        setExportProgress(null)
+      }
     }
   }, [startDate, endDate, imileToken])
 
@@ -67,5 +72,5 @@ export function useRouteDifficultyAverageVolume(startDate: string | null, endDat
     }
   }, [load])
 
-  return { data, loading, error }
+  return { data, loading, error, exportProgress }
 }

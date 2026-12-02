@@ -140,6 +140,7 @@ const LEGEND_BAR_MAX_PX = 42
 type Props = {
   data: VendorRegionMapResult | null
   loading: boolean
+  exportProgress?: { outCount: number; totalCount: number } | null
   selectedSupplierKeys: string[]
   colorMap: Map<string, string>
   metric: MapMetric
@@ -272,6 +273,7 @@ const nfMerge = new Intl.NumberFormat('en-AU')
 export function VendorRegionMapCanvas({
   data,
   loading,
+  exportProgress,
   selectedSupplierKeys,
   colorMap,
   metric,
@@ -1114,7 +1116,7 @@ export function VendorRegionMapCanvas({
         ) : null}
       </div>
 
-      {loading ? <VendorRegionMapLoading /> : null}
+      {loading ? <VendorRegionMapLoading progress={exportProgress} /> : null}
     </div>
   )
 }

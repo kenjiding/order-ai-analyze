@@ -17,6 +17,9 @@ const COLUMNS = [
 ]
 
 const STEP_MS = 3200
+const nf = new Intl.NumberFormat('en-AU')
+
+export type MapExportProgress = { outCount: number; totalCount: number }
 
 function formatElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`
@@ -25,7 +28,7 @@ function formatElapsed(seconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-export function VendorRegionMapLoading() {
+export function VendorRegionMapLoading({ progress }: { progress?: MapExportProgress | null }) {
   const { t } = useTranslation('vendorRegionMap')
   const steps = useMemo(
     () => STEP_KEYS.map((key) => ({ key, label: t(`loadingSteps.${key}`) })),
@@ -49,8 +52,15 @@ export function VendorRegionMapLoading() {
     return () => window.clearInterval(id)
   }, [steps.length])
 
-  const active = steps[stepIndex]!
-  const lingering = stepIndex === steps.length - 1 && elapsed >= Math.ceil((STEP_MS * steps.length) / 1000)
+  const downloading = progress != null
+  const percent =
+    progress && progress.totalCount > 0
+      ? Math.min(100, Math.round((progress.outCount / progress.totalCount) * 100))
+      : null
+  const shownStep = downloading ? 0 : stepIndex
+  const active = steps[shownStep]!
+  const lingering =
+    !downloading && stepIndex === steps.length - 1 && elapsed >= Math.ceil((STEP_MS * steps.length) / 1000)
 
   return (
     <div className="vrm-map-loading" role="status" aria-live="polite" aria-busy="true">
@@ -84,14 +94,19 @@ export function VendorRegionMapLoading() {
             {lingering ? t('loadingLarge') : active.label}
           </div>
           <p className="vrm-map-loading__hint">
-            {t('loadingWait', { seconds: formatElapsed(elapsed) })}
+            {downloading && progress.totalCount > 0
+              ? t('loadingFetchProgress', {
+                  outCount: nf.format(progress.outCount),
+                  totalCount: nf.format(progress.totalCount),
+                  seconds: formatElapsed(elapsed),
+                })
+              : t('loadingWait', { seconds: formatElapsed(elapsed) })}
           </p>
         </div>
 
         <ol className="vrm-map-loading__steps" aria-hidden>
           {steps.map((step, index) => {
-            const state =
-              index < stepIndex ? 'done' : index === stepIndex ? 'active' : 'pending'
+            const state = index < shownStep ? 'done' : index === shownStep ? 'active' : 'pending'
             return (
               <li key={step.key} className="vrm-map-loading__step" data-state={state}>
                 <span className="vrm-map-loading__dot" />
@@ -101,8 +116,26 @@ export function VendorRegionMapLoading() {
           })}
         </ol>
 
-        <div className="vrm-map-loading__track" aria-hidden>
-          <span className="vrm-map-loading__fill" />
+        <div
+          className="vrm-map-loading__track"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={percent == null || !progress ? undefined : progress.totalCount}
+          aria-valuenow={percent == null || !progress ? undefined : progress.outCount}
+          aria-valuetext={
+            downloading && progress.totalCount > 0
+              ? t('loadingFetchProgress', {
+                  outCount: nf.format(progress.outCount),
+                  totalCount: nf.format(progress.totalCount),
+                  seconds: formatElapsed(elapsed),
+                })
+              : undefined
+          }
+        >
+          <span
+            className={percent == null ? 'vrm-map-loading__fill' : 'vrm-map-loading__fill vrm-map-loading__fill--determinate'}
+            style={percent == null ? undefined : { width: `${percent}%` }}
+          />
         </div>
       </div>
     </div>

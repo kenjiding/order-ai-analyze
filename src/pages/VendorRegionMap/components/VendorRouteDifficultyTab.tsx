@@ -8,6 +8,7 @@ import { formatDensity } from '../regionMetrics'
 import { colorFromMap } from '../vendorColors'
 import type { useVendorRegionMapPage } from '../useVendorRegionMapPage'
 import type { RouteDifficultyAverageVolume } from '../useRouteDifficultyAverageVolume'
+import type { ExportProgress } from '../vendorRegionMapApi'
 import { useWarehouseConfigData } from '../useWarehouseConfigData'
 import {
   computeRouteDifficulty,
@@ -215,9 +216,10 @@ function RouteBreakdownTable({ routes, routeAvg }: { routes: RouteDifficultyRow[
 type Props = {
   page: ReturnType<typeof useVendorRegionMapPage>
   avgVolume: RouteDifficultyAverageVolume | null
+  exportProgress?: ExportProgress | null
 }
 
-export function VendorRouteDifficultyTab({ page, avgVolume }: Props) {
+export function VendorRouteDifficultyTab({ page, avgVolume, exportProgress }: Props) {
   const { t } = useTranslation('vendorRegionMap')
   const { regionWarehouse, stations, loaded: warehouseConfigLoaded } = useWarehouseConfigData()
   const routeAvg = avgVolume?.routeAvg ?? new Map<string, number>()
@@ -351,7 +353,12 @@ export function VendorRouteDifficultyTab({ page, avgVolume }: Props) {
           <p className="text-sm text-slate-500">
             {avgVolume
               ? t('difficulty.avgVolumeHint', { days: avgVolume.validDays })
-              : t('difficulty.avgVolumeLoading')}
+              : exportProgress
+                ? t('exportProgress', {
+                    outCount: exportProgress.outCount,
+                    totalCount: exportProgress.totalCount,
+                  })
+                : t('difficulty.avgVolumeLoading')}
           </p>
         ) : null}
       </section>

@@ -978,32 +978,49 @@ export function useScannerEfficiencyPage() {
       // 建任务后由前端按固定节奏轮询状态，用 outCount/totalCount（已导出/总数）展示真实进度。
       const created = await startInboundScanExport({ imileToken: token, startDate, endDate })
 
-      const POLL_INTERVAL_MS = 2000
-      const POLL_MAX_ATTEMPTS = 150 // 封顶 5 分钟，避免无限轮询
-      let outFilePath = ''
-      for (let attempt = 0; attempt < POLL_MAX_ATTEMPTS; attempt += 1) {
-        const status = await checkInboundScanExportStatus({
-          imileToken: token,
-          jobId: created.jobId,
-          userCode: created.userCode,
-        })
-        if (status.done) {
-          outFilePath = status.outFilePath
-          break
+      let records: unknown[]
+      let fetched: number
+      if (created.cached) {
+        records = created.records
+        fetched = created.meta.fetched
+      } else {
+        const POLL_INTERVAL_MS = 2000
+        const POLL_MAX_ATTEMPTS = 150 // 封顶 5 分钟，避免无限轮询
+        let outFilePath = ''
+        for (let attempt = 0; attempt < POLL_MAX_ATTEMPTS; attempt += 1) {
+          const status = await checkInboundScanExportStatus({
+            imileToken: token,
+            jobId: created.jobId,
+            userCode: created.userCode,
+          })
+          if (status.done) {
+            outFilePath = status.outFilePath
+            break
+          }
+          setScanFetchProgress({ outCount: status.outCount, totalCount: status.totalCount })
+          if (attempt < POLL_MAX_ATTEMPTS - 1) await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
         }
-        setScanFetchProgress({ outCount: status.outCount, totalCount: status.totalCount })
-        if (attempt < POLL_MAX_ATTEMPTS - 1) await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
-      }
-      if (!outFilePath) {
-        throw new Error(String(i18n.t('toast.inboundExportTimeout', { ns: 'scannerEfficiency' })))
-      }
+        if (!outFilePath) {
+          throw new Error(String(i18n.t('toast.inboundExportTimeout', { ns: 'scannerEfficiency' })))
+        }
 
-      const finished = await finishInboundScanExport({ imileToken: token, outFilePath })
-      console.log('[ScannerEfficiency] iMile 到件导出结果（records，未裁剪）', finished.records)
+        const finished = await finishInboundScanExport({
+          imileToken: token,
+          outFilePath,
+          stationCode: created.stationCode,
+          exportStart: created.exportStart,
+          exportEnd: created.exportEnd,
+          startDate,
+          endDate,
+        })
+        records = finished.records
+        fetched = finished.meta.fetched
+      }
+      console.log('[ScannerEfficiency] iMile 到件导出结果（records，未裁剪）', records)
 
       const result = {
-        records: finished.records as unknown[],
-        meta: { startDate, endDate, totalResult: finished.meta.fetched, fetched: finished.meta.fetched },
+        records,
+        meta: { startDate, endDate, totalResult: fetched, fetched },
       }
 
       const sourceLabel = `iMile 到件导出（${startDate} ~ ${endDate}）`

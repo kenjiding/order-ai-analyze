@@ -14,7 +14,7 @@ import {
   type FeishuChatMemberOption,
 } from '../feishuWebhookTestApi'
 import { FeishuLarkMdEditor } from '../../../components/FeishuLarkMdEditor'
-import { useGlobalFilterStore } from '../../../stores/globalFilterStore'
+import { StationSelect } from '../../../components/Layout/StationSelect'
 import type { SupplierMentionContact } from '../../../shared/supplierPushConfig'
 import { showToast } from '../../../utils/toast'
 
@@ -59,8 +59,6 @@ export function FleetSupplierEditModal({
 }: Props) {
   const { t } = useTranslation('pushNotifications')
   const [form] = Form.useForm<FormValues>()
-  const stations = useGlobalFilterStore((s) => s.stations)
-  const stationsLoading = useGlobalFilterStore((s) => s.stationsLoading)
   const [botChats, setBotChats] = useState<FeishuBotChatOption[]>([])
   const [botChatsLoading, setBotChatsLoading] = useState(false)
   const [chatMembers, setChatMembers] = useState<FeishuChatMemberOption[]>([])
@@ -398,15 +396,11 @@ export function FleetSupplierEditModal({
               name="stationCode"
               tooltip={t('fleetEdit.stationCodeTooltip')}
             >
-              <Select
+              <StationSelect
+                showIcon={false}
                 allowClear
-                showSearch
-                loading={stationsLoading}
                 placeholder={t('fleetEdit.selectStation')}
-                filterOption={(input, opt) =>
-                  (opt?.label ?? '').toLowerCase().includes(input.toLowerCase())
-                }
-                options={stations.map((s) => ({ label: s.label, value: s.value }))}
+                className="w-full"
               />
             </Form.Item>
 

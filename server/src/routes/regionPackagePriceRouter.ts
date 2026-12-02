@@ -2,7 +2,15 @@ import { Router, type Request, type Response } from 'express'
 import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 import type { AuthenticatedRequest } from '../auth/middleware'
 import { getDb, schema } from '../db'
-import { queryImileInboundScans } from '../imile/inbound'
+import { resolveInboundExportStationCode } from '../imile/inbound'
+import {
+  enumerateDates,
+  fetchAndStoreInboundScanDays,
+  loadInboundScanExportRecords,
+  missingInboundScanDates,
+  inboundCacheToday,
+  loadInboundScanCacheDays,
+} from '../imile/inboundScanCache'
 import { fetchJanusAusWaybills, type JanusAusWaybillRow } from '../imile/janusClient'
 import { dedupeScansByWaybill } from '../vendorRegionMap/parseInbound'
 import { readImileTokenFromRequest } from './imileAuth'
@@ -374,14 +382,30 @@ regionPackagePriceRouter.post('/align-route-code', async (req: Request, res: Res
     }
     const priceByArea = new Map(priceRows.map((r) => [`${r.postcode}|${r.suburb.toUpperCase()}`, r]))
 
-    const timeRange = { startTime: `${startDate} 00:00:00`, endTime: `${endDate} 23:59:59` }
-    const scanResult = await queryImileInboundScans({ imileToken: token, ...timeRange })
-    if (!scanResult.ok) {
-      res.status(502).json({ ok: false, error: `到件查询失败：${scanResult.message}`, status: scanResult.status })
+    const stationCode = resolveInboundExportStationCode()
+    const dates = enumerateDates(startDate, endDate)
+    const cached = await loadInboundScanCacheDays(stationCode, dates)
+    const missing = missingInboundScanDates({ dates, cached, today: inboundCacheToday() })
+    if (missing.length > 0) {
+      const stored = await fetchAndStoreInboundScanDays({
+        imileToken: token,
+        stationCode,
+        startDate: missing[0]!,
+        endDate: missing[missing.length - 1]!,
+        writeDates: missing,
+      })
+      if (!stored.ok) {
+        res.status(502).json({ ok: false, error: `到件查询失败：${stored.message}`, status: stored.status })
+        return
+      }
+    }
+    const records = await loadInboundScanExportRecords(stationCode, dates)
+    if (!records) {
+      res.status(500).json({ ok: false, error: '到件缓存写入后仍缺日期' })
       return
     }
 
-    const scans = dedupeScansByWaybill(scanResult.records)
+    const scans = dedupeScansByWaybill(records)
     if (scans.length === 0) {
       res.status(400).json({ ok: false, error: '该时间段内没有查到到件记录，未执行任何变更' })
       return

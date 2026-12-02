@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createRunBudget, resolveOrchestratorDecision, type OrchestratorModelMessage } from './orchestrator'
+import { createRunBudget, evaluateFieldGapVeto, resolveOrchestratorDecision, type OrchestratorModelMessage, type PendingFieldGap } from './orchestrator'
 
 const capabilityIds = new Set(['dispatch24h', 'supplierConfig'])
 
@@ -82,6 +82,33 @@ test('工具参数不是合法 JSON → 当成空对象，不抛异常', () => {
   const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'dispatch24h', arguments: '不是 json' } }] }
   const result = resolveOrchestratorDecision(message, capabilityIds)
   assert.deepEqual(result, { action: 'call_capability', toolCallId: 'c1', capabilityId: 'dispatch24h', rawArgs: {} })
+})
+
+test('evaluateFieldGapVeto：有未解决缺口且决策是 finish_answer → 否决，带上候选能力提示', () => {
+  const gap: PendingFieldGap = { missingFields: ['ndrStatus'], candidates: [{ field: 'ndrStatus', capabilityId: 'centerWaybillQuery', description: 'NDR状态' }] }
+  const result = evaluateFieldGapVeto(gap, { action: 'finish_answer', toolCallId: 'c1' })
+  assert.equal(result.veto, true)
+  if (result.veto) {
+    assert.match(result.message, /ndrStatus/)
+    assert.match(result.message, /centerWaybillQuery/)
+  }
+})
+
+test('evaluateFieldGapVeto：没有候选能力时也否决，提示转 ask_user/report_unsupported', () => {
+  const gap: PendingFieldGap = { missingFields: ['ndrStatus'], candidates: [] }
+  const result = evaluateFieldGapVeto(gap, { action: 'finish_answer', toolCallId: 'c1' })
+  assert.equal(result.veto, true)
+})
+
+test('evaluateFieldGapVeto：没有缺口时不否决', () => {
+  const result = evaluateFieldGapVeto(undefined, { action: 'finish_answer', toolCallId: 'c1' })
+  assert.deepEqual(result, { veto: false })
+})
+
+test('evaluateFieldGapVeto：有缺口但决策不是 finish_answer 时不否决', () => {
+  const gap: PendingFieldGap = { missingFields: ['ndrStatus'], candidates: [] }
+  const result = evaluateFieldGapVeto(gap, { action: 'ask_user', toolCallId: 'c1', question: '?' })
+  assert.deepEqual(result, { veto: false })
 })
 
 test('createRunBudget: 墙钟预算约 8 分钟，轮次预算跟 MAX_ITERATIONS 一致', () => {

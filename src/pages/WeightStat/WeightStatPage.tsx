@@ -1,4 +1,4 @@
-import { Alert, Button, DatePicker, Empty, Select, Table, Tabs } from 'antd'
+import { Alert, Button, DatePicker, Empty, Table, Tabs } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import type { Dayjs } from 'dayjs'
 import {
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { StationSelect } from '../../components/Layout/StationSelect'
 import { DIMENSION_CHART_TOP_N, DimensionRangeChart } from './components/DimensionRangeChart'
 import { MiniBarCell } from './components/MiniBarCell'
 import { WeightRangeEditor } from './components/WeightRangeEditor'
@@ -134,14 +135,14 @@ export default function WeightStatPage() {
               <label className="mb-1.5 block text-sm font-medium text-slate-700">
                 {t('filter.station')}
               </label>
-              <Select
-                mode="multiple"
-                value={v.stationCodes}
-                onChange={v.setStationCodes}
-                options={v.stationOptions}
-                placeholder={t('filter.stationPlaceholder')}
+              <StationSelect
+                multiple
+                showIcon={false}
                 allowClear
                 maxTagCount="responsive"
+                value={v.stationCodes}
+                onChange={v.setStationCodes}
+                placeholder={t('filter.stationPlaceholder')}
                 className="w-[320px]"
               />
             </div>

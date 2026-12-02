@@ -4,6 +4,7 @@ import {
   computeInHubStockRange,
   IN_HUB_PACKAGE_LOSS_QUERIES,
   mergeWaybillNosByScanType,
+  projectInHubWaybillRows,
 } from './inHubWaybillInventory'
 
 // 需求给定：参考日 2026-07-18 时各天数区间的 start/end
@@ -52,6 +53,27 @@ test('IN_HUB_PACKAGE_LOSS_QUERIES 覆盖未关闭/已关闭 × 1504/400', () => 
       { scanType: '400', stockReportType: 'closed' },
     ],
   )
+})
+
+test('projectInHubWaybillRows 投影出全部明细字段、按 waybillNo 去重保留先出现的一条', () => {
+  const rows = projectInHubWaybillRows([
+    { waybillNo: 'WB001', inboundDate: '2026-07-01', stageDesc: '在库', interceptDesc: null, extraneous: 'x' },
+    { waybillNo: 'WB001', inboundDate: '2026-07-02', stageDesc: '重复行应被忽略' },
+    { waybillNo: 'WB002', inboundDate: '2026-07-03' },
+  ])
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].waybillNo, 'WB001')
+  assert.equal(rows[0].inboundDate, '2026-07-01')
+  assert.equal(rows[0].stageDesc, '在库')
+  assert.equal(rows[0].interceptDesc, '')
+  assert.ok(!('extraneous' in rows[0]))
+  assert.equal(rows[1].waybillNo, 'WB002')
+  assert.equal(rows[1].stageDesc, '')
+})
+
+test('projectInHubWaybillRows 过滤非法行/空运单号', () => {
+  const rows = projectInHubWaybillRows([null, 'not a record', { waybillNo: '  ' }, { waybillNo: 'WB003' }])
+  assert.deepEqual(rows.map((r) => r.waybillNo), ['WB003'])
 })
 
 test('mergeWaybillNosByScanType 同 scanType 的未关闭与已关闭并集去重', () => {

@@ -1,5 +1,5 @@
 import { createDeepSeekClient } from '../openaiClient'
-import { runGeneratedReducer } from './codeSandbox'
+import { runGeneratedReducer, type SandboxRunResult } from './codeSandbox'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow } from './core/trustBoundary'
 
 /** 1 分钟——数据量大、逻辑复杂时 3s 容易误杀正常计算，放宽到 1 分钟，仍然是个硬上限不会无限挂着 */
@@ -21,7 +21,9 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
     '3. 返回值必须是体积很小的 JSON（只放回答这个问题需要的聚合/明细结果），不要把 rows 原样整个返回。',
     '4. 不能使用 require、import、fetch、网络请求、文件系统，只能做纯粹的数组/字符串/数学运算。',
     '5. 时间字符串格式是 "YYYY-MM-DD HH:mm:ss"，比较时间直接用 new Date(str.replace(" ", "T")).getTime()。',
-    '6. 字段说明里如果同一个时间点有 xxx 和 xxxLocal 两个字段（比如 deliveryTime/deliveryTimeLocal）：' +
+    '6. 如果问题里提到的概念在上面的可用字段清单里找不到对应字段，不能悄悄忽略这部分、只回答你能回答的部分却让它看起来' +
+      '像完整答案——返回值要在 JSON 里带一个 caveat 字符串字段，如实说明这部分做不到、为什么做不到。',
+    '7. 字段说明里如果同一个时间点有 xxx 和 xxxLocal 两个字段（比如 deliveryTime/deliveryTimeLocal）：' +
       '算两个时间点之间的时间差（比如判断是否超过24小时）用不带 Local 的原始字段即可；' +
       '只要问题涉及"几点前/几点后/上午/下午"这类按当地时钟时间判断的，必须用带 Local 的字段去比较' +
       '时钟数字，不要用不带 Local 的原始字段——那是墨尔本时间，各州有时差，直接比较时钟数字会算错。',
@@ -33,7 +35,23 @@ function extractCode(raw: string): string {
   return (fenced ? fenced[1] : raw).trim()
 }
 
-export type CodeGenReducerResult = { ok: true; result: unknown } | { ok: false; error: string }
+export type CodeGenReducerResult = { ok: true; result: unknown } | { ok: false; error: string; missingFields?: string[] }
+
+/**
+ * 纯函数，单测用：把沙箱执行结果翻译成最终结果——引用了数据集里不存在的字段，直接判定为"缺字段"，
+ * 不占用重试次数（字段真不存在，重写代码也没用，这不是代码写错了，是数据集本身回答不了这个问题）。
+ */
+export function interpretReducerRun(run: SandboxRunResult): CodeGenReducerResult {
+  if (!run.ok) return { ok: false, error: run.error }
+  if (run.unknownFieldAccesses.length) {
+    return {
+      ok: false,
+      error: `生成的代码访问了数据集里不存在的字段：${run.unknownFieldAccesses.join('、')}`,
+      missingFields: run.unknownFieldAccesses,
+    }
+  }
+  return { ok: true, result: run.result }
+}
 
 /**
  * 核心思路：不把整批 rows 丢给 LLM 消耗 token，只给字段说明+小样例让它写一段处理代码，
@@ -70,8 +88,10 @@ export async function runCodeGenReducer(
 
     await emit?.(`代码已生成，正在沙箱中对全量 ${rows.length} 条数据执行…`)
     const run = runGeneratedReducer(code, rows, SANDBOX_TIMEOUT_MS)
-    if (run.ok) return { ok: true, result: run.result }
-    lastError = run.error
+    const interpreted = interpretReducerRun(run)
+    if (interpreted.ok) return interpreted
+    if (interpreted.missingFields?.length) return interpreted
+    lastError = interpreted.error
   }
   return { ok: false, error: lastError }
 }

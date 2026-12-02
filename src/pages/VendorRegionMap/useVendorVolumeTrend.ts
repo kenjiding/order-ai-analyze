@@ -24,6 +24,7 @@ export function useVendorVolumeTrend() {
   // 服务端只吐「按天计数」的原始数据；脏数据阈值和天/周切换在下面本地重算，不重新请求
   const [rawData, setRawData] = useState<VendorVolumeTrendRawResult | null>(null)
   const [loading, setLoading] = useState(false)
+  const [exportProgress, setExportProgress] = useState<{ outCount: number; totalCount: number } | null>(null)
   const [error, setError] = useState('')
   const [selectedSupplierKeys, setSelectedSupplierKeys] = useState<string[]>([])
   const [routeSupplierKey, setRouteSupplierKey] = useState('')
@@ -43,13 +44,17 @@ export function useVendorVolumeTrend() {
       return
     }
     setLoading(true)
+    setExportProgress(null)
     setError('')
     try {
-      const raw = await fetchVendorVolumeTrend({
-        imileToken: token,
-        startDate: dateRange[0].format('YYYY-MM-DD'),
-        endDate: dateRange[1].format('YYYY-MM-DD'),
-      })
+      const raw = await fetchVendorVolumeTrend(
+        {
+          imileToken: token,
+          startDate: dateRange[0].format('YYYY-MM-DD'),
+          endDate: dateRange[1].format('YYYY-MM-DD'),
+        },
+        setExportProgress,
+      )
       setRawData(raw)
       const view = computeTrendView({ raw, dirtyThreshold, granularity })
       // 十几条线一起画会糊成一团：默认只亮票量前几家，未匹配的那条不默认参与
@@ -76,6 +81,7 @@ export function useVendorVolumeTrend() {
       showToast(message, 'error')
     } finally {
       setLoading(false)
+      setExportProgress(null)
     }
   }, [dateRange, dirtyThreshold, granularity, imileToken])
 
@@ -116,6 +122,7 @@ export function useVendorVolumeTrend() {
     setGranularity,
     data,
     loading,
+    exportProgress,
     error,
     selectedSupplierKeys,
     toggleSupplier,

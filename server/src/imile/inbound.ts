@@ -123,6 +123,17 @@ const INBOUND_EXPORT_BIZ_TYPE = 12024
 const INBOUND_EXPORT_MODULE_ID = 10002
 const INBOUND_EXPORT_JOB_NAME = '到件扫描'
 const INBOUND_EXPORT_PAGE = { envPrefix: 'IMILE_INBOUND_EXPORT', defaults: IMILE_DC_SCAN_QUERY_PORTAL }
+
+/** 与 ipep 导出建任务时的 hubcode 解析一致，缓存键用这个站点编码。 */
+export function resolveInboundExportStationCode(): string {
+  return buildImilePortalHeaders({
+    token: '0',
+    envPrefix: INBOUND_EXPORT_PAGE.envPrefix,
+    defaults: INBOUND_EXPORT_PAGE.defaults,
+    sharedEnvPrefixes: ['IMILE_TRACK'],
+    injectUserCode: true,
+  }).hubcode
+}
 // 导出 xlsx 的中文表头 → 字段名，取自真实导出文件核实；字段名同时兼容 parseInboundScanRecord
 // （供应商推送用）和 normalizeInboundApiRecord（物流运营工作台分拣效率用）各自读取的 key
 const INBOUND_EXPORT_COLUMN_MAP: Record<string, string> = {
@@ -136,6 +147,11 @@ const INBOUND_EXPORT_COLUMN_MAP: Record<string, string> = {
   扫描类型: 'scanType',
   派件网点: 'deliveryStation',
   扫描网点: 'scanStation',
+  扫描网点编码: 'scanStationCode',
+  扫描站点编码: 'scanStationCode',
+  收件省: 'consigneeProvince',
+  收件人省份: 'consigneeProvince',
+  收件省份: 'consigneeProvince',
   商家名称: 'clientName',
 }
 
@@ -163,6 +179,8 @@ export async function queryImileInboundScansExport(input: {
   waybillNos?: string[]
   /** 建任务/轮询/下载的人话进度透传给调用方——不传就是今天的静默行为，不影响定时任务等既有调用方 */
   onStep?: (label: string) => void | Promise<void>
+  /** 协作式暂停标志，轮询的每个 tick 都会检查一次——不传就是今天的行为（没法被暂停） */
+  shouldAbort?: () => boolean | Promise<boolean>
 }): Promise<{ ok: true; records: Record<string, string>[] } | InboundQueryError> {
   const token = normalizeImileToken(input.imileToken)
   const result = await fetchImileExportRows(
@@ -176,7 +194,7 @@ export async function queryImileInboundScansExport(input: {
       moduleId: INBOUND_EXPORT_MODULE_ID,
     },
     INBOUND_EXPORT_COLUMN_MAP,
-    { onStep: input.onStep },
+    { onStep: input.onStep, shouldAbort: input.shouldAbort },
   )
   if (!result.ok) {
     return { ok: false, status: result.status, message: `到件扫描导出${result.message}`, rawText: result.rawText }

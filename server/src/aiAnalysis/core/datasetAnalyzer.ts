@@ -65,9 +65,19 @@ function getDataset(datasetId: string, now = Date.now()): DatasetEntry | undefin
   return entry
 }
 
+/**
+ * 给"数据集列引用"（$datasetColumn）用：取出某个数据集某一列的全量真实值，不经过模型的上下文——
+ * 只narrow暴露这一列，不整个暴露内部 rows，调用方拿到的是服务端直接搬运的数据，不是模型自己抄的。
+ */
+export function getDatasetColumn(datasetId: string, field: string, now = Date.now()): string[] | undefined {
+  const entry = getDataset(datasetId, now)
+  if (!entry) return undefined
+  return entry.rows.map((row) => row[field] ?? '')
+}
+
 export type AnalyzeDatasetResult =
   | ({ ok: true } & { result: unknown })
-  | { ok: false; error: string }
+  | { ok: false; error: string; missingFields?: string[] }
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
 export async function analyzeDataset(
@@ -78,5 +88,5 @@ export async function analyzeDataset(
   const entry = getDataset(datasetId)
   if (!entry) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
   const generated: CodeGenReducerResult = await runCodeGenReducer(question, entry.rows, entry.fieldDescriptions, emit)
-  return generated.ok ? { ok: true, result: generated.result } : { ok: false, error: generated.error }
+  return generated.ok ? { ok: true, result: generated.result } : { ok: false, error: generated.error, missingFields: generated.missingFields }
 }
