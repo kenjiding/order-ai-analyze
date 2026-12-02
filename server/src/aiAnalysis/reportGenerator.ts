@@ -2,7 +2,7 @@ import { createDeepSeekClient } from '../openaiClient'
 import type { CollectedCapabilityResult } from './core/capability'
 import { UNTRUSTED_DATA_RULE, wrapUntrustedData } from './core/trustBoundary'
 
-function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomplete: boolean): string {
+function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomplete: boolean, hasVisualization: boolean): string {
   const glossary = Object.assign({}, ...entries.map((e) => e.glossary))
   const lines = [
     '你是一个数据分析报告撰写助手。下面给你的 JSON 数据都已经算好/取到（可能来自多个数据来源，按调用顺序排列），你只负责用通顺的中文组织成一段分析报告。',
@@ -20,6 +20,12 @@ function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomple
   ]
   if (incomplete) {
     lines.push('本次信息收集没有在限定的调用次数内查全，必须在报告开头明确提示"以下结果基于已查到的部分数据，可能不完整"。')
+  }
+  if (hasVisualization) {
+    lines.push(
+      '这批数据会自动配一张图表单独展示给用户（系统自动判断、自动生成，不需要你操心），所以报告正文不需要再用' +
+        '"建议画成柱状图/可以用图表展示"这类话去描述图表本身——图表已经在旁边了，直接讲数据结论就好。',
+    )
   }
   lines.push(UNTRUSTED_DATA_RULE)
   return lines.join('\n\n')
@@ -39,7 +45,12 @@ function buildComposeUserContent(entries: CollectedCapabilityResult[], question:
  * 只能把 collected 里的所有数据（可能混了之前话题顺手查到的无关数据）平铺直叙地写一遍，
  * 容易出现"答案被无关内容淹没、结论段落跑题"的问题。
  */
-export async function composeFinalReport(entries: CollectedCapabilityResult[], question: string, incomplete = false): Promise<string> {
+export async function composeFinalReport(
+  entries: CollectedCapabilityResult[],
+  question: string,
+  incomplete = false,
+  hasVisualization = false,
+): Promise<string> {
   if (!entries.length) return '没有查到任何可用于回答这个问题的数据。'
 
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
@@ -52,7 +63,7 @@ export async function composeFinalReport(entries: CollectedCapabilityResult[], q
     temperature: 0.4,
     max_tokens: 3000,
     messages: [
-      { role: 'system', content: buildComposeSystemPrompt(entries, incomplete) },
+      { role: 'system', content: buildComposeSystemPrompt(entries, incomplete, hasVisualization) },
       { role: 'user', content: buildComposeUserContent(entries, question) },
     ],
   })

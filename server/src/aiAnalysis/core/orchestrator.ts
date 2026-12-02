@@ -6,6 +6,8 @@ import { listCapabilities } from '../toolRegistry'
 import type { ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY } from './businessGlossary'
 import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
+import { generateVisualization, pickChartableRows } from './autoVisualize'
+import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
 import { resolveDatasetColumnRefs } from './datasetColumnRef'
 import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
 import { buildCapabilityTool } from './schemaBuilder'
@@ -31,7 +33,7 @@ export function createRunBudget(): RunBudget {
 }
 
 export type AgentRunArtifact =
-  | { status: 'done'; report: string; results: CollectedCapabilityResult[] }
+  | { status: 'done'; report: string; results: CollectedCapabilityResult[]; visualization?: AiVisualization }
   | { status: 'clarify'; question: string }
   | { status: 'unsupported'; message: string }
   /** 用户主动点了暂停：跟 done 一样是正常收尾（job 仍然是 succeeded），collected 带出去给下一轮继续用 */
@@ -385,8 +387,15 @@ export async function runAgentOrchestrator(
     if (decision.action === 'finish_answer') {
       const veto = evaluateFieldGapVeto(pendingFieldGap, decision)
       if (!veto.veto) {
-        const report = await composeFinalReport(collected, lastUserQuestion(messages))
-        return { status: 'done', report, results: collected }
+        // 要不要配图、配什么图，不是模型在这里要决定的事——完全由 collected 的数据形状决定
+        // （见 autoVisualize.ts 顶部注释），跟 composeFinalReport 一样是收尾时自动触发的确定性步骤。
+        const question = lastUserQuestion(messages)
+        const chartableRows = pickChartableRows(collected)
+        const [report, visualization] = await Promise.all([
+          composeFinalReport(collected, question, false, Boolean(chartableRows)),
+          chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
+        ])
+        return { status: 'done', report, results: collected, visualization }
       }
       if (message) conversation.push(message as ChatCompletionMessageParam)
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: veto.message }) })
@@ -509,8 +518,14 @@ export async function runAgentOrchestrator(
   }
 
   // 硬上限：强制收尾，caveat 明确提示可能不完整（规则 6/12：失败要可见，不能静默截断）
-  const report = collected.length
-    ? await composeFinalReport(collected, lastUserQuestion(messages), true)
-    : '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。'
-  return { status: 'done', report, results: collected }
+  if (!collected.length) {
+    return { status: 'done', report: '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。', results: collected }
+  }
+  const question = lastUserQuestion(messages)
+  const chartableRows = pickChartableRows(collected)
+  const [report, visualization] = await Promise.all([
+    composeFinalReport(collected, question, true, Boolean(chartableRows)),
+    chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
+  ])
+  return { status: 'done', report, results: collected, visualization }
 }

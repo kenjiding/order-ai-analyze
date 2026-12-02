@@ -167,9 +167,9 @@ export async function pollImileExportJob(
   params: { moduleId: number; userCode: string; jobType: number; bizType: number; jobId: string },
   options?: ExportJobPollOptions,
 ): Promise<{ ok: true; outFilePath: string } | ImileExportJobError> {
-  const intervalMs = options?.intervalMs ?? 2000
-  const maxStalledAttempts = options?.maxStalledAttempts ?? 40 // 连续 80s 没有新进度才算卡住
-  const maxTotalAttempts = options?.maxTotalAttempts ?? 300 // 即使一直有进展，10 分钟兜底上限
+  const intervalMs = options?.intervalMs ?? 5000
+  const maxStalledAttempts = options?.maxStalledAttempts ?? 16 // 连续 80s 没有新进度才算卡住
+  const maxTotalAttempts = options?.maxTotalAttempts ?? 120 // 即使一直有进展，10 分钟兜底上限
 
   let lastOutCount = -1
   let stalledCount = 0

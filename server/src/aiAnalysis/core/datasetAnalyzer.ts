@@ -22,9 +22,10 @@ function pruneExpired(now: number): void {
  * 兜底：有些上游接口的原始返回没有固定 schema（比如 StagnantWaybillRow 带的是 [key: string]: unknown），
  * 能力文件里手写的 fieldDescriptions 只覆盖了当初想到的那几个字段，真实数据可能还带着别的列。
  * 这里按实际这批数据第一行有哪些 key 兜底补全，没写中文含义的字段用字段名本身占位，而不是让它在
- * 字段说明里直接消失——消失了模型会以为这个字段不存在，답的时候就会漏答或者误判成"数据里没有"。
+ * 字段说明里直接消失——消失了模型会以为这个字段不存在，答的时候就会漏答或者误判成"数据里没有"。
+ * 导出给 autoVisualize.ts 复用：同样的"字段名没有现成说明就占位"需求。
  */
-function fillMissingFieldDescriptions(rows: Record<string, string>[], fieldDescriptions: Record<string, string>): Record<string, string> {
+export function fillMissingFieldDescriptions(rows: Record<string, string>[], fieldDescriptions: Record<string, string>): Record<string, string> {
   const sample = rows[0]
   if (!sample) return fieldDescriptions
   const merged = { ...fieldDescriptions }
@@ -75,9 +76,7 @@ export function getDatasetColumn(datasetId: string, field: string, now = Date.no
   return entry.rows.map((row) => row[field] ?? '')
 }
 
-export type AnalyzeDatasetResult =
-  | ({ ok: true } & { result: unknown })
-  | { ok: false; error: string; missingFields?: string[] }
+export type AnalyzeDatasetResult = { ok: true; result: unknown } | { ok: false; error: string; missingFields?: string[] }
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
 export async function analyzeDataset(

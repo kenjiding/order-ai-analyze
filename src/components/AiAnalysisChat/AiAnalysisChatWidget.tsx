@@ -13,6 +13,7 @@ import {
   type ChatMessage,
 } from '../../api/aiAnalysisApi'
 import { MarkdownRenderer } from '../Markdown/MarkdownRenderer'
+import { AiVisualizationView } from './AiVisualizationView'
 import './aiAnalysisChat.css'
 
 const LAST_CONVERSATION_KEY = 'ai-analysis:last-conversation-id'
@@ -153,7 +154,8 @@ export function AiAnalysisChatWidget({ open, onOpenChange }: AiAnalysisChatWidge
                 : artifact.status === 'paused'
                   ? artifact.summary
                   : artifact.message
-          setMessages((prev) => [...prev, { role: 'assistant', content: text }])
+          const visualization = artifact.status === 'done' ? artifact.visualization : undefined
+          setMessages((prev) => [...prev, { role: 'assistant', content: text, visualization }])
           setActiveRunEvents(null)
           setLoading(false)
           scrollToBottom()
@@ -225,6 +227,7 @@ export function AiAnalysisChatWidget({ open, onOpenChange }: AiAnalysisChatWidge
                 </span>
                 <div className="aic-bubble aic-bubble--assistant">
                   <MarkdownRenderer content={m.content} />
+                  {m.visualization && <AiVisualizationView visualization={m.visualization} />}
                 </div>
               </div>
             ),

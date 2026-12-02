@@ -1,9 +1,11 @@
 import { backendFetch } from './httpClient'
 import { getApiBaseUrl } from '../utils/apiBaseUrl'
+import type { AiVisualization } from '../../shared/aiAnalysis/visualization'
 
 export type ChatMessage = {
   role: 'user' | 'assistant'
   content: string
+  visualization?: AiVisualization
 }
 
 export type AgentRunEvent = { seq: number; at: string; label: string }
@@ -13,7 +15,12 @@ export type ToolRunResult =
   | { kind: 'content'; content: string; caveats: string[] }
 
 export type AgentRunArtifact =
-  | { status: 'done'; report: string; results: Array<{ capabilityId: string; glossary: Record<string, string>; result: ToolRunResult }> }
+  | {
+      status: 'done'
+      report: string
+      results: Array<{ capabilityId: string; glossary: Record<string, string>; result: ToolRunResult }>
+      visualization?: AiVisualization
+    }
   | { status: 'clarify'; question: string }
   | { status: 'unsupported'; message: string }
   | { status: 'paused'; summary: string }

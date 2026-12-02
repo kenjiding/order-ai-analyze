@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createRunBudget, evaluateFieldGapVeto, resolveOrchestratorDecision, type OrchestratorModelMessage, type PendingFieldGap } from './orchestrator'
+import {
+  createRunBudget,
+  evaluateFieldGapVeto,
+  resolveOrchestratorDecision,
+  type OrchestratorModelMessage,
+  type PendingFieldGap,
+} from './orchestrator'
 
 const capabilityIds = new Set(['dispatch24h', 'supplierConfig'])
 

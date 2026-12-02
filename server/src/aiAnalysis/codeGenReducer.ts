@@ -27,10 +27,16 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
       '算两个时间点之间的时间差（比如判断是否超过24小时）用不带 Local 的原始字段即可；' +
       '只要问题涉及"几点前/几点后/上午/下午"这类按当地时钟时间判断的，必须用带 Local 的字段去比较' +
       '时钟数字，不要用不带 Local 的原始字段——那是墨尔本时间，各州有时差，直接比较时钟数字会算错。',
+    '8. 如果算出来的结果里包含一批可以互相比较的记录（比如按供应商/站点/日期/维度拆出的多行统计，' +
+      '适合用表格或图表对比展示），把这批记录放进返回对象的 rows 字段——一个数组，每个元素是扁平对象' +
+      '（字段值只用字符串/数字/布尔，不要嵌套对象/数组），不管这批记录是不是整个返回值的主体，都放进' +
+      '这个固定的 rows 字段，不要换别的字段名、也不要只放在某个嵌套更深的位置。如果答案本来就是单一' +
+      '数字、一段文字、或者压根没有多行可比较的东西，不需要加这个字段。',
   ].join('\n\n')
 }
 
-function extractCode(raw: string): string {
+/** 导出给 renderCodeGen.ts 复用——两边都是"模型只输出一个函数，可能裹了 ```代码块```"的同一种解析需求 */
+export function extractCode(raw: string): string {
   const fenced = raw.match(/```(?:javascript|js)?\n?([\s\S]*?)```/)
   return (fenced ? fenced[1] : raw).trim()
 }

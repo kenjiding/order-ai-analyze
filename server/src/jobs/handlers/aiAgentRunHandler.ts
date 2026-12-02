@@ -69,7 +69,8 @@ export const aiAgentRunHandler: JobHandler = {
                 : artifact.message
         const collectedForMeta = artifact.status === 'done' ? artifact.results : artifact.status === 'paused' ? artifact.collected : []
         const metadata = deriveMessageMetadata(collectedForMeta)
-        await appendMessage(payload.conversationId, { role: 'assistant', content: text, metadata })
+        const visualization = artifact.status === 'done' ? artifact.visualization : undefined
+        await appendMessage(payload.conversationId, { role: 'assistant', content: text, metadata, visualization })
       }
       return { artifactPayload: artifact }
     }

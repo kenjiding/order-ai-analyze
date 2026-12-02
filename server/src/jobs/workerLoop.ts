@@ -81,6 +81,13 @@ export async function startWorkerLoop(workerId: string): Promise<WorkerLoopHandl
     notifySlot()
   }
 
+  // 进程刚起来，不可能持有任何“正在跑”的 job——DB 里如果还有 running 记录，一定是上次进程
+  // 被杀/崩溃留下的孤儿锁，没必要等 staleLockMinutes（默认 30 分钟）的心跳超时才被动回收，
+  // 否则用户重启完后端马上重新提问，仍会被 hasActiveRunJob 挡住，体验上像是没重启生效。
+  // ponytail: 假设 job worker 只有单进程（当前架构如此，workerIndex.ts 没走 cluster），
+  // 立即收回所有 running 是安全的；如果以后要横向扩多个 worker 进程，这里要改成只收自己上次遗留的锁。
+  await recoverStaleRunningJobs(0)
+
   const pollOnce = async () => {
     if (!running) return
     await recoverStaleRunningJobs(staleLockMinutes)
