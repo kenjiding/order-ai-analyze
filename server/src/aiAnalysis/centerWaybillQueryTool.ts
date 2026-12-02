@@ -26,10 +26,21 @@ import {
   WAYBILL_QUERY_BATCH_SIZE,
   wideSearchWindow,
 } from '../imile/centerWaybillQuery'
-import { fetchImileExportRows, POLL_ABORTED_STATUS } from '../imile/ipepExportJob'
+import { fetchImileExportRows, POLL_ABORTED_STATUS, type ExportStepNotice } from '../imile/ipepExportJob'
 import { normalizeImileToken, runWithImileHubcode, sleep } from '../imile/shared'
+import type { AgentRunNotice } from './agentRunEvents'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
 import { createShortTermCache } from './core/shortTermCache'
+
+/** 批次数是展示前缀，活动身份留在导出链路自己生成的 activityId 上，这样每一批仍是独立的一条进度。 */
+function prefixExportStep(
+  prefix: string,
+  report?: (notice: AgentRunNotice) => Promise<void>,
+): (notice: ExportStepNotice) => Promise<void> {
+  return async (notice) => {
+    await report?.({ ...notice, label: `${prefix}${notice.label}` })
+  }
+}
 
 /** 给一批运单号补入站时间——同一用户短时间内问到同一组运单号直接复用。按单号查对不上站点+日期缓存，不读那份库。 */
 const inboundScanByWaybillNosCache = createShortTermCache<Map<string, string>>()
@@ -69,7 +80,7 @@ export function buildScanDateLookup(records: Record<string, string>[]): Map<stri
 async function resolveFromDateRange(
   params: { startDate: string; endDate: string; stationCode: string },
   userId: string,
-  reportSubProgress?: (label: string) => Promise<void>,
+  reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
   /** 协作式暂停标志：这一步本身是个可能耗时很久的导出轮询，必须跟后面的批量详情查询一样能被暂停，
    * 不能让用户点了暂停还是只能干等到轮询超时 */
   checkPauseRequested?: () => Promise<boolean>,
@@ -113,7 +124,7 @@ async function lookupScanDates(
   waybillNos: string[],
   normalizedToken: string,
   userId: string,
-  reportSubProgress?: (label: string) => Promise<void>,
+  reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
 ): Promise<Map<string, string>> {
   if (!waybillNos.length) return new Map()
   const cacheKey = `${userId}::${[...waybillNos].sort().join(',')}`
@@ -303,7 +314,7 @@ async function fetchCenterWaybillRows(
   userId: string,
   /** 查不到运单自己派件站点配置时的兜底时区——用当前账号所在州，好过完全不转换 */
   fallbackRegionCode: string,
-  reportSubProgress?: (label: string) => Promise<void>,
+  reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
   /** 协作式暂停标志：每一批开始前、以及导出轮询的每个 tick 都会检查一次 */
   checkPauseRequested?: () => Promise<boolean>,
 ): Promise<{ rows: CachedWaybillRow[]; requestedWaybillNos: string[]; paused?: boolean }> {
@@ -362,7 +373,7 @@ async function fetchCenterWaybillRows(
       CENTER_WAYBILL_QUERY_COLUMN_MAP,
       {
         shouldAbort: checkPauseRequested,
-        onStep: (label) => reportSubProgress?.(`第 ${i + 1}/${batches.length} 批：${label}`),
+        onStep: prefixExportStep(`第 ${i + 1}/${batches.length} 批：`, reportSubProgress),
       },
     )
     if (!result.ok) {

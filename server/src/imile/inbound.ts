@@ -10,6 +10,7 @@ import {
   downloadImileExportRows,
   fetchImileExportFileUrl,
   fetchImileExportRows,
+  type ExportStepNotice,
   type ImileExportJobStatus,
 } from './ipepExportJob'
 import { fetchPaginatedResultRows } from './paginatedQuery'
@@ -177,8 +178,8 @@ export async function queryImileInboundScansExport(input: {
   endTime: string
   /** 只查这些运单号的到件扫描记录（不传走原来的"按时间范围查全部"行为） */
   waybillNos?: string[]
-  /** 建任务/轮询/下载的人话进度透传给调用方——不传就是今天的静默行为，不影响定时任务等既有调用方 */
-  onStep?: (label: string) => void | Promise<void>
+  /** 建任务/轮询/下载的进度透传给调用方——不传就是静默，不影响定时任务等既有调用方 */
+  onStep?: (notice: ExportStepNotice) => void | Promise<void>
   /** 协作式暂停标志，轮询的每个 tick 都会检查一次——不传就是今天的行为（没法被暂停） */
   shouldAbort?: () => boolean | Promise<boolean>
 }): Promise<{ ok: true; records: Record<string, string>[] } | InboundQueryError> {

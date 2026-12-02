@@ -13,6 +13,7 @@ import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
 import { buildCapabilityTool } from './schemaBuilder'
 import { createShortTermCache } from './shortTermCache'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow, wrapUntrustedData } from './trustBoundary'
+import type { AgentRunNotice } from '../agentRunEvents'
 import type { CapabilityDefinition, CapabilityResult, CollectedCapabilityResult } from './capability'
 
 /** 能力调用结果的粗粒度兜底缓存：参数完全一样才命中——跟某个能力自己内部更细粒度的缓存（比如
@@ -314,7 +315,7 @@ export async function runAgentOrchestrator(
   regionCode: string,
   isSuperAdmin: boolean,
   userId: string,
-  emit: (label: string) => Promise<void>,
+  emit: (notice: AgentRunNotice) => Promise<void>,
   checkPauseRequested: () => Promise<boolean>,
   priorCheckpoint?: { collected: CollectedCapabilityResult[] },
 ): Promise<AgentRunArtifact> {

@@ -12,6 +12,7 @@ import {
   queryImileInboundScansExport,
   type InboundQueryError,
 } from './inbound'
+import type { ExportStepNotice } from './ipepExportJob'
 import { runWithImileHubcode } from './shared'
 
 export type InboundScanCacheRow = {
@@ -326,7 +327,7 @@ export async function fetchAndStoreInboundScanDays(input: {
   endDate: string
   /** 只覆盖这些日期。区间里已经缓存好的天不要传进来。 */
   writeDates: string[]
-  onStep?: (label: string) => void | Promise<void>
+  onStep?: (notice: ExportStepNotice) => void | Promise<void>
   shouldAbort?: () => boolean | Promise<boolean>
 }): Promise<{ ok: true; skipped: number } | InboundQueryError> {
   const result = await runWithImileHubcode(input.stationCode, () =>

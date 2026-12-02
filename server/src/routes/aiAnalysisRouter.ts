@@ -15,7 +15,7 @@ import {
   listConversations,
 } from '../aiAnalysis/conversationRepository'
 import type { CollectedCapabilityResult } from '../aiAnalysis/core/capability'
-import type { AgentRunEvent } from '../aiAnalysis/agentRunEvents'
+import { takeUnsentEvents, type AgentRunEvent } from '../aiAnalysis/agentRunEvents'
 import type { ChatMessage } from '../aiAnalysis/types'
 
 /** 这个会话下所有还没跑完的 ai-agent.run job（可能不止一个，比如误触发了两次提问） */
@@ -203,7 +203,7 @@ aiAnalysisRouter.get(
     res.setHeader('Connection', 'keep-alive')
     res.flushHeaders()
 
-    let sent = 0
+    const seenRev = new Map<number, number>()
     let closed = false
     req.on('close', () => {
       closed = true
@@ -221,8 +221,8 @@ aiAnalysisRouter.get(
       }
 
       const events = ((current.progress as { events?: AgentRunEvent[] } | null)?.events) ?? []
-      for (const e of events.slice(sent)) send('progress', e)
-      sent = events.length
+      // 同一条活动的进度是原地改 rev，数组长度不变，不能只按新增下标发送
+      for (const e of takeUnsentEvents(seenRev, events)) send('progress', e)
 
       if (current.status === 'succeeded') {
         send('done', current.artifactPayload)

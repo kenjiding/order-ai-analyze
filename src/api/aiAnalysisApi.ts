@@ -8,7 +8,19 @@ export type ChatMessage = {
   visualization?: AiVisualization
 }
 
-export type AgentRunEvent = { seq: number; at: string; label: string }
+export type AgentRunTick = { at: string; label: string }
+
+/** 与 server/src/aiAnalysis/agentRunEvents.ts 的事件形状一致。rev 缺省时按 1 处理。 */
+export type AgentRunEvent = {
+  seq: number
+  rev?: number
+  at: string
+  label: string
+  activityId?: string
+  /** 0 到 1。没有可靠总数时不传。 */
+  progress?: number
+  ticks?: AgentRunTick[]
+}
 
 export type ToolRunResult =
   | { kind: 'analytics'; overall: Record<string, unknown>; items: Array<Record<string, unknown>>; caveats: string[] }
@@ -47,7 +59,8 @@ export async function startAgentRun(
 }
 
 /**
- * 用 SSE 订阅一次 run：onEvent 收到追加事件，onDone 收到终态 artifactPayload，onError 收到失败原因。
+ * 用 SSE 订阅一次 run：onEvent 收到新步骤，或同一条活动的进度更新（按 seq 替换）。
+ * onDone 收到终态 artifactPayload，onError 收到失败原因。
  * 返回取消函数，调用方在组件卸载/开始下一轮提问时调用，提前断开连接。
  */
 export function subscribeAgentRun(

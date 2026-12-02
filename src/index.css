@@ -473,3 +473,73 @@ body::before {
     font-size: 16px !important;
   }
 }
+
+@keyframes aic-open {
+  0% {
+    opacity: 0;
+    transform: translate3d(36px, -20px, 0) scale(0.9);
+  }
+  62% {
+    opacity: 1;
+    transform: translate3d(-4px, 2px, 0) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes aic-close {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(28px, -16px, 0) scale(0.92);
+  }
+}
+
+@keyframes aic-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes aic-stub {
+  from {
+    transform: scaleY(0);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .aic-motion-enter {
+    transform-origin: right top;
+    animation: aic-open 460ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    will-change: transform, opacity;
+  }
+
+  .aic-motion-enter .aic-motion-body {
+    animation: aic-rise 380ms cubic-bezier(0.16, 1, 0.3, 1) 80ms both;
+  }
+
+  .aic-motion-enter .aic-motion-stub {
+    transform-origin: center top;
+    animation: aic-stub 280ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
+  }
+
+  .aic-motion-leave {
+    transform-origin: right top;
+    animation: aic-close 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+}

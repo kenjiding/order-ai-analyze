@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { Table } from 'antd'
+import { createPortal } from 'react-dom'
+import { Maximize2, X } from 'lucide-react'
 import type { AiVisualization } from '../../../shared/aiAnalysis/visualization'
 
 /** 沙箱里的渲染函数既没收到 ai-viz-ready 也没报错（卡死/死循环），判定为失败，不会一直转圈 */
@@ -67,15 +68,74 @@ ${visualization.renderCode}
 }
 
 function FallbackTable({ rows }: { rows: AiVisualization['fallbackRows'] }) {
-  const columns = Object.keys(rows[0] ?? {}).map((key) => ({ title: key, dataIndex: key, key }))
+  const columns = Object.keys(rows[0] ?? {})
+  if (columns.length === 0) return null
   return (
-    <Table
-      className="aic-viz-fallback-table"
-      size="small"
-      columns={columns}
-      dataSource={rows.map((row, i) => ({ ...row, key: i }))}
-      pagination={false}
-    />
+    <div className="mt-2 overflow-x-auto">
+      <table className="w-full border-collapse text-left text-[12px] leading-4">
+        <thead>
+          <tr>
+            {columns.map((column) => (
+              <th key={column} className="border-b border-[var(--admin-line)] bg-[var(--admin-bg)] px-2 py-2 font-medium text-[var(--admin-text)]">
+                {column}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={index}>
+              {columns.map((column) => (
+                <td key={column} className="border-b border-[var(--admin-line)] px-2 py-2 text-[var(--admin-text)] tabular-nums">
+                  {row[column]}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+/** 放大查看的浮层：聊天气泡里的小图只有 260px 高，供应商一多、系列一多就挤成一团看不清——
+ * 点右上角的放大按钮，用同一份 srcDoc 在一个大得多的浮层里再渲染一遍（沙箱里的渲染是纯函数、
+ * 幂等，重新跑一次没有副作用），不需要重新请求数据或重新生成渲染代码。 */
+function ExpandedOverlay({ srcDoc, onClose }: { srcDoc: string; onClose: () => void }) {
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/50 p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label="放大查看图表"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-[min(82vh,760px)] w-[min(92vw,1080px)] flex-col overflow-hidden rounded-xl bg-white shadow-[0_12px_32px_rgba(34,50,71,0.24)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-11 shrink-0 items-center justify-end border-b border-[var(--admin-line)] px-2">
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={onClose}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--admin-muted)] transition-colors hover:text-[var(--admin-text)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <iframe sandbox="allow-scripts" srcDoc={srcDoc} title="AI 可视化（放大）" className="min-h-0 flex-1 bg-white" />
+      </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -86,6 +146,7 @@ type Props = { visualization: AiVisualization }
 export function AiVisualizationView({ visualization }: Props) {
   const [g2Source, setG2Source] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement>(null)
 
   useEffect(() => {
@@ -118,13 +179,26 @@ export function AiVisualizationView({ visualization }: Props) {
   if (failed) return <FallbackTable rows={visualization.fallbackRows} />
   if (!g2Source) return null
 
+  const srcDoc = buildSandboxHtml(g2Source, visualization)
+
   return (
-    <iframe
-      ref={iframeRef}
-      className="aic-viz-frame"
-      sandbox="allow-scripts"
-      srcDoc={buildSandboxHtml(g2Source, visualization)}
-      title="AI 可视化"
-    />
+    <div className="relative mt-2">
+      <iframe
+        ref={iframeRef}
+        className="h-[260px] w-full max-w-full rounded-lg border border-[var(--admin-line)] bg-white"
+        sandbox="allow-scripts"
+        srcDoc={srcDoc}
+        title="AI 可视化"
+      />
+      <button
+        type="button"
+        aria-label="放大查看图表"
+        onClick={() => setExpanded(true)}
+        className="absolute top-1.5 right-1.5 flex h-7 w-7 items-center justify-center rounded-md border border-[var(--admin-line)] bg-white/90 text-[var(--admin-muted)] transition-colors hover:text-[var(--admin-text)]"
+      >
+        <Maximize2 className="h-3.5 w-3.5" />
+      </button>
+      {expanded && <ExpandedOverlay srcDoc={srcDoc} onClose={() => setExpanded(false)} />}
+    </div>
   )
 }

@@ -1,3 +1,4 @@
+import type { AgentRunNotice } from '../agentRunEvents'
 import type { ToolRunResult } from '../toolTypes'
 
 /**
@@ -55,7 +56,7 @@ export type CapabilityDefinition = {
     regionCode: string,
     isSuperAdmin: boolean,
     userId: string,
-    reportSubProgress?: (label: string) => Promise<void>,
+    reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
     /** 协作式暂停标志，只有跑得久的能力（目前只有 centerWaybillQuery）需要在内部多批循环里检查 */
     checkPauseRequested?: () => Promise<boolean>,
   ) => Promise<CapabilityResult>

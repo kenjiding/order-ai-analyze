@@ -23,14 +23,19 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
     '2. container 是一个已经有宽高的空 DOM 元素，data 是运行时传入的真实完整数据数组（结构跟上面的样例一致，' +
       '所有字段值都是字符串，数值/日期需要自己转换）。你写的函数只能通过 data 参数读取数值，绝对不能在代码里' +
       '硬编码任何具体的业务数值——样例里看到的数字也不能照抄进代码，哪怕只是当成"举例"。',
-    '3. 只能用全局已提供的 G2（AntV G2 5.x，比如 const chart = new G2.Chart({ container }); chart.data(data); ' +
-      "chart.interval().encode('x', ...).encode('y', ...); chart.render();）画图，或者直接操作 container 的原生 " +
-      'DOM/innerHTML 做排版（表格、卡片等）。不允许 import/require、不允许创建 <script>、不允许发起任何网络请求' +
-      '（fetch/XHR/WebSocket 等）——这些能力在运行环境里本来就不可用，调用了也只会报错。',
+    '3. 只能用全局已提供的 G2（AntV G2 5.x，比如 const chart = new G2.Chart({ container, autoFit: true }); ' +
+      "chart.data(data); chart.interval().encode('x', ...).encode('y', ...); chart.render();）画图，或者直接操作 " +
+      'container 的原生 DOM/innerHTML 做排版（表格、卡片等）。不允许 import/require、不允许创建 <script>、' +
+      '不允许发起任何网络请求（fetch/XHR/WebSocket 等）——这些能力在运行环境里本来就不可用，调用了也只会报错。',
     '4. 根据用户想要的效果和数据本身的特点（维度多少、是不是时间序列、数值量级差异大不大等）自己判断最合适的' +
       '图表类型/布局，不要生搬硬套固定模板，也不要盲目加不必要的装饰。',
     '5. 做好空数据/异常数据的兜底（比如某个数值字段转换失败就跳过那一行，而不是让整个函数抛出异常），但不要' +
       '悄悄吞掉明显的数据缺口。',
+    '6. 必须做自适应：container 的实际宽高由外层页面决定，同一份代码可能在一个很窄的小卡片里渲染，也可能' +
+      '在用户点击放大后、一个大得多的浮层里原样重新渲染一遍——不能写死任何像素宽高，也不能只适配某一种尺寸。' +
+      '用 G2 时必须传 autoFit: true（已经在上面示例里写了），让图表自动跟随 container 的实际宽高、容器大小变化' +
+      '时自动重新布局；自己写 HTML/CSS 时一律用 width:100%/height:100%、flex/grid 等相对单位撑满 container，' +
+      '文字/表格允许换行或出现横向滚动，不要用固定 px 宽度导致在窄容器里被截断、在宽容器里却留一大块空白。',
   ].join('\n\n')
 }
 
