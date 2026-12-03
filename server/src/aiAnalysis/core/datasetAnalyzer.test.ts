@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { DatasetTooLargeError, MAX_DATASET_ROWS } from './datasetLimits'
 import { analyzeDataset, describeDataset, getDatasetColumn, registerDataset } from './datasetAnalyzer'
 
 test('registerDataset + describeDataset：给模型的摘要不含全量 rows，只有样例', () => {
@@ -35,6 +36,11 @@ test('getDatasetColumn：取出指定列的全量真实值，缺失值补空字�
   const rows: Record<string, string>[] = [{ waybillNo: 'W1' }, { waybillNo: 'W2' }, {}]
   const datasetId = registerDataset(rows, { waybillNo: '运单号' }, 3_000)
   assert.deepEqual(getDatasetColumn(datasetId, 'waybillNo', 3_000), ['W1', 'W2', ''])
+})
+
+test('registerDataset：行数超过 MAX_DATASET_ROWS 时拒绝登记，抛 DatasetTooLargeError，不做任何截断', () => {
+  const rows = Array.from({ length: MAX_DATASET_ROWS + 1 }, (_, i) => ({ waybillNo: String(i) }))
+  assert.throws(() => registerDataset(rows, {}), DatasetTooLargeError)
 })
 
 test('getDatasetColumn：数据集不存在/过期返回 undefined', () => {

@@ -24,8 +24,11 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
       '所有字段值都是字符串，数值/日期需要自己转换）。你写的函数只能通过 data 参数读取数值，绝对不能在代码里' +
       '硬编码任何具体的业务数值——样例里看到的数字也不能照抄进代码，哪怕只是当成"举例"。',
     '3. 只能用全局已提供的 G2（AntV G2 5.x，比如 const chart = new G2.Chart({ container, autoFit: true }); ' +
-      "chart.data(data); chart.interval().encode('x', ...).encode('y', ...); chart.render();）画图，或者直接操作 " +
-      'container 的原生 DOM/innerHTML 做排版（表格、卡片等）。不允许 import/require、不允许创建 <script>、' +
+      "chart.data(data); chart.interval().encode('x', ...).encode('y', ...).tooltip({ items: [{ channel: 'y' }] }); " +
+      'chart.render();）画图，或者直接操作 container 的原生 DOM/innerHTML 做排版（表格、卡片等）。' +
+      'tooltip/label/style 等这类配置只能链在 mark 后面（chart.interval()/chart.line()/chart.area() 等调用返回的' +
+      '那个对象，像示例里 .tooltip(...) 紧跟在 .encode(...) 后面那样），chart 这个顶层对象本身没有 tooltip 方法，' +
+      '不能写 chart.tooltip(...)——这是实测出现过的报错，必须避免。不允许 import/require、不允许创建 <script>、' +
       '不允许发起任何网络请求（fetch/XHR/WebSocket 等）——这些能力在运行环境里本来就不可用，调用了也只会报错。',
     '4. 根据用户想要的效果和数据本身的特点（维度多少、是不是时间序列、数值量级差异大不大等）自己判断最合适的' +
       '图表类型/布局，不要生搬硬套固定模板，也不要盲目加不必要的装饰。',

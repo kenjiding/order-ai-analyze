@@ -64,22 +64,13 @@ test('computeDispatch24hMet: 缺派件或签收时间 → 空字符串（未知�
   assert.equal(computeDispatch24hMet({ deliveryTime: '2025-01-01 10:00:00', signDate: '' }), '')
 })
 
-test('缓存：TTL 内命中', () => {
+// 缓存现在存 Redis（见 shortTermCache.ts），测试环境不配 REDIS_URL，这里只验证「没有 Redis 时
+// 必须优雅降级为未命中」这条正确性要求本身；真实的 TTL/按 regionCode 共享行为需要一个真实 Redis
+// 实例，留给手动/集成验证（见 AI 分析缓存共享的 plan 文档）。
+test('缓存：没有配置 Redis 时，get 永远未命中，不抛错', async () => {
   const row = { waybillNo: '6111826925782', dispatch24hMet: 'Y' as const }
-  setCachedWaybillRow('u1', '6111826925782', row, 1_000)
-  assert.deepEqual(getCachedWaybillRow('u1', '6111826925782', 1_000 + 60_000), row)
-})
-
-test('缓存：超过 30 分钟没再被读到才视为未命中（shortTermCache.ts 默认 TTL，滑动续命，期间没读过等价于固定从写入算起）', () => {
-  const row = { waybillNo: '6111826074415', dispatch24hMet: 'N' as const }
-  setCachedWaybillRow('u1', '6111826074415', row, 1_000)
-  assert.equal(getCachedWaybillRow('u1', '6111826074415', 1_000 + 30 * 60_000 + 1), undefined)
-})
-
-test('缓存：按 userId 隔离，不同用户不互相命中', () => {
-  const row = { waybillNo: '6050626947198', dispatch24hMet: '' as const }
-  setCachedWaybillRow('u1', '6050626947198', row, 1_000)
-  assert.equal(getCachedWaybillRow('u2', '6050626947198', 1_000), undefined)
+  await setCachedWaybillRow('SA', '6111826925782', row)
+  assert.equal(await getCachedWaybillRow('SA', '6111826925782'), undefined)
 })
 
 test('compute2D3DMet: 2D 口径用入站时间(scanDate)算，不是派件时间，<=48小时 → Y', () => {

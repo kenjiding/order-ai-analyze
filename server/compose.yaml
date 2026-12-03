@@ -19,6 +19,20 @@ services:
       retries: 5
       start_period: 30s
 
+  redis:
+    image: docker.io/library/redis:7-alpine
+    container_name: warehouse-redis
+    restart: unless-stopped
+    mem_limit: 2g
+    # AI 分析共享缓存：运单详情/能力调用结果，纯缓存不是持久化数据，不挂 volume，重启丢了重新拉就是
+    command: redis-server --maxmemory 1536mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   warehouse-server:
     build:
       # 需包含 ../shared（前后端共用 rankingScore 等）
@@ -60,9 +74,17 @@ services:
     image: warehouse-server:latest
     container_name: warehouse-worker
     restart: unless-stopped
-    mem_limit: 8g
+    # 16g/10g：AI 分析单次能力调用最多搬 MAX_DATASET_ROWS=50万行原始数据进内存（实测约 2.8KB/行，
+    # 50万行约 1.4GB，加沙箱计算阶段的中间对象按 4KB/行估到约 2GB）。真正同时跑几个大数据集由
+    # LARGE_DATASET_CONCURRENCY 决定，它取 min(自身值, JOB_WORKER_CONCURRENCY)——默认
+    # JOB_WORKER_CONCURRENCY=2 时实际是 2（限流不会触发），只有把 JOB_WORKER_CONCURRENCY 提到 4 以上
+    # 才会真的卡在 3。按 3 算 50万×4KB×3≈6GB，10GB 堆留约 4GB 余量；堆外留 6GB 给原生内存/buffer。
+    # 这些数字是估算起点，落地后要用真实数据观察 Node 实际 RSS 回头校准，不是定案
+    mem_limit: 16g
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       warehouse-server:
         condition: service_healthy
@@ -71,8 +93,9 @@ services:
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-warehouse}@postgres:5432/${POSTGRES_DB:-warehouse}
+      REDIS_URL: redis://redis:6379
       JOB_ARTIFACT_DIR: /data/job-artifacts
-      NODE_OPTIONS: --max-old-space-size=3072
+      NODE_OPTIONS: --max-old-space-size=10240
     command: ['sh', '-c', 'pnpm worker:start']
     volumes:
       - job_artifacts:/data/job-artifacts

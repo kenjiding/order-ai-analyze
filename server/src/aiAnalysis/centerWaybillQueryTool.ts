@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { inArray } from 'drizzle-orm'
 import { classifyClientCodeBrand } from '../../../shared/clientCode/platformClientCodes'
 import { getDb, schema } from '../db'
@@ -30,6 +31,7 @@ import { fetchImileExportRows, POLL_ABORTED_STATUS, type ExportStepNotice } from
 import { normalizeImileToken, runWithImileHubcode, sleep } from '../imile/shared'
 import type { AgentRunNotice } from './agentRunEvents'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
+import { assertWithinDatasetLimit } from './core/datasetLimits'
 import { createShortTermCache } from './core/shortTermCache'
 
 /** 批次数是展示前缀，活动身份留在导出链路自己生成的 activityId 上，这样每一批仍是独立的一条进度。 */
@@ -42,8 +44,10 @@ function prefixExportStep(
   }
 }
 
-/** 给一批运单号补入站时间——同一用户短时间内问到同一组运单号直接复用。按单号查对不上站点+日期缓存，不读那份库。 */
-const inboundScanByWaybillNosCache = createShortTermCache<Map<string, string>>()
+/** 给一批运单号补入站时间——同一区域短时间内问到同一组运单号直接复用（不按 userId 隔离：运单明细内容
+ * 跟查询者是谁无关，只按站点/区域权限过滤，同一区域不同用户应该共享）。按单号查对不上站点+日期缓存，不读那份库。
+ * value 存成 Record<string,string>（不是 Map）——Map 不能直接 JSON.stringify，这里存进 Redis 前后要转换。 */
+const inboundScanByWaybillNosCache = createShortTermCache<Record<string, string>>({ namespace: 'inboundScanByWaybillNos' })
 
 export type CenterWaybillQueryParams =
   /** stationCode 可选：提供了能让 2D/3D 入站时间核对更准（到件扫描记录按单个站点查，查错站点会拿到空结果） */
@@ -123,20 +127,25 @@ async function resolveFromDateRange(
 async function lookupScanDates(
   waybillNos: string[],
   normalizedToken: string,
-  userId: string,
+  regionCode: string,
   reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
 ): Promise<Map<string, string>> {
   if (!waybillNos.length) return new Map()
-  const cacheKey = `${userId}::${[...waybillNos].sort().join(',')}`
-  return inboundScanByWaybillNosCache.getOrFetch(cacheKey, async () => {
+  // 号集本身做哈希再当 key：直接拼接的话 9000 个号就是 120KB 的 key、50 万个号是 6MB 的 key，
+  // 每次 get/set 都要把这串发过网络，还要占 Redis 的 key 内存（原来是进程内 Map 的 key，不走网络，
+  // 搬到 Redis 后才成问题）。固定 64 字符的摘要同样能保证"号集完全一致才算命中"
+  const digest = createHash('sha256').update([...waybillNos].sort().join(',')).digest('hex')
+  const cacheKey = `${regionCode}::${digest}`
+  const result = await inboundScanByWaybillNosCache.getOrFetch(cacheKey, async () => {
     const { startTime, endTime } = wideSearchWindow()
     const inboundResult = await queryImileInboundScansExport({ imileToken: normalizedToken, startTime, endTime, waybillNos, onStep: reportSubProgress })
     if (!inboundResult.ok) {
       await reportSubProgress?.(`查询入站时间失败（2D/3D 字段会缺失）：${inboundResult.message}`)
-      return new Map()
+      return {}
     }
-    return buildScanDateLookup(inboundResult.records)
+    return Object.fromEntries(buildScanDateLookup(inboundResult.records))
   })
+  return new Map(Object.entries(result))
 }
 
 /** 表头 Chinese → 字段名反过来：字段名 → 中文含义，喂给核心层的通用数据集分析器当"这批数据有哪些字段"的说明 */
@@ -201,19 +210,42 @@ export type CachedWaybillRow = Record<string, string> & { dispatch24hMet: 'Y' | 
 /**
  * 按单个 waybillNo 缓存导出结果，不是按整次请求的号集缓存——同一轮对话里问 {A,B} 再追问 {A}，
  * 后一问能直接命中缓存，不用等全套号集完全一致才算命中。
+ * 按 regionCode 分桶，不按 userId——运单明细内容跟查询者是谁无关，只按站点/区域权限过滤，
+ * 同一区域不同用户查同一批运单号应该直接共享，不用各自重新打一遍上游接口。
  */
-const waybillRowCache = createShortTermCache<CachedWaybillRow>()
+const waybillRowCache = createShortTermCache<CachedWaybillRow>({ namespace: 'waybillRow' })
 
-function waybillRowCacheKey(userId: string, waybillNo: string): string {
-  return `${userId}::${waybillNo}`
+function waybillRowCacheKey(regionCode: string, waybillNo: string): string {
+  return `${regionCode}::${waybillNo}`
 }
 
-export function getCachedWaybillRow(userId: string, waybillNo: string, now = Date.now()): CachedWaybillRow | undefined {
-  return waybillRowCache.get(waybillRowCacheKey(userId, waybillNo), now)
+export async function getCachedWaybillRow(regionCode: string, waybillNo: string): Promise<CachedWaybillRow | undefined> {
+  return waybillRowCache.get(waybillRowCacheKey(regionCode, waybillNo))
 }
 
-export function setCachedWaybillRow(userId: string, waybillNo: string, row: CachedWaybillRow, now = Date.now()): void {
-  waybillRowCache.set(waybillRowCacheKey(userId, waybillNo), row, now)
+export async function setCachedWaybillRow(regionCode: string, waybillNo: string, row: CachedWaybillRow): Promise<void> {
+  await waybillRowCache.set(waybillRowCacheKey(regionCode, waybillNo), row)
+}
+
+/** 批量读——一个请求里要查的 waybillNo 可能上到几十万个，必须一个 Redis 管道打完，不能逐个 await。
+ * 返回值按 waybillNo（不是 redis key）为 key，方便调用方直接用。 */
+async function getCachedWaybillRows(regionCode: string, waybillNos: string[]): Promise<Map<string, CachedWaybillRow>> {
+  const hits = await waybillRowCache.mget(waybillNos.map((no) => waybillRowCacheKey(regionCode, no)))
+  const byWaybillNo = new Map<string, CachedWaybillRow>()
+  for (const no of waybillNos) {
+    const hit = hits.get(waybillRowCacheKey(regionCode, no))
+    if (hit) byWaybillNo.set(no, hit)
+  }
+  return byWaybillNo
+}
+
+/** 批量写——同理，一个批次（最多 WAYBILL_QUERY_BATCH_SIZE 条）一次管道写完 */
+async function setCachedWaybillRows(regionCode: string, rows: CachedWaybillRow[]): Promise<void> {
+  const entries: Array<[string, CachedWaybillRow]> = []
+  for (const row of rows) {
+    if (row.waybillNo) entries.push([waybillRowCacheKey(regionCode, row.waybillNo), row])
+  }
+  await waybillRowCache.mset(entries)
 }
 
 /**
@@ -278,7 +310,6 @@ export function validateCenterWaybillQueryParams(rawArgs: unknown): CapabilityPa
  * 这样某一批中途暂停/失败时，前面已经下载成功的批次不会被一起丢掉（见仓库规则 6：失败要可见，不能把已完成的工作静默丢弃） */
 async function computeAndCacheBatchRows(
   batchRows: Record<string, string>[],
-  userId: string,
   scanDateByWaybillNo: Map<string, string>,
   fallbackRegionCode: string,
 ): Promise<CachedWaybillRow[]> {
@@ -303,9 +334,7 @@ async function computeAndCacheBatchRows(
       signDateLocal: row.signDate?.trim() ? localDateTimeInTz(iMileStrToMs(row.signDate), tz) : '',
     }
   })
-  for (const row of rowsWithMet) {
-    if (row.waybillNo) setCachedWaybillRow(userId, row.waybillNo, row)
-  }
+  await setCachedWaybillRows(fallbackRegionCode, rowsWithMet)
   return rowsWithMet
 }
 
@@ -333,11 +362,16 @@ async function fetchCenterWaybillRows(
   }
   const uniqueNos = [...new Set(waybillNos.filter((no) => no.trim().length > 0))]
   if (!uniqueNos.length) return { rows: [], requestedWaybillNos: [] }
+  // 一个运单号基本对应一行，所以这里按号数先早拒一次：不早拒的话，超限的查询要把全部导出批次
+  // 跑完（50 万个号 = 100 个批次，可能几十分钟）才在 registerDataset 那道闸被拒，
+  // 内存峰值和时间都已经白花了，护栏等于形同虚设
+  assertWithinDatasetLimit(uniqueNos.length)
 
+  const cachedByWaybillNo = await getCachedWaybillRows(fallbackRegionCode, uniqueNos)
   const cachedRows: CachedWaybillRow[] = []
   const missingNos: string[] = []
   for (const no of uniqueNos) {
-    const cached = getCachedWaybillRow(userId, no)
+    const cached = cachedByWaybillNo.get(no)
     if (cached) cachedRows.push(cached)
     else missingNos.push(no)
   }
@@ -354,7 +388,7 @@ async function fetchCenterWaybillRows(
   const normalizedToken = normalizeImileToken(token)
 
   if (typedParams.mode === 'waybillNos') {
-    scanDateByWaybillNo = await lookupScanDates(missingNos, normalizedToken, userId, reportSubProgress)
+    scanDateByWaybillNo = await lookupScanDates(missingNos, normalizedToken, fallbackRegionCode, reportSubProgress)
   }
 
   const { startTime, endTime } = wideSearchWindow()
@@ -381,7 +415,9 @@ async function fetchCenterWaybillRows(
       throw new Error(`中心运单查询${result.message}`)
     }
     // 这一批算好、缓存好才算数——下一批万一超时/被暂停，这一批已经落地的结果不会被一起丢掉
-    rows.push(...(await computeAndCacheBatchRows(result.rows, userId, scanDateByWaybillNo, fallbackRegionCode)))
+    rows.push(...(await computeAndCacheBatchRows(result.rows, scanDateByWaybillNo, fallbackRegionCode)))
+    // 上面按号数的早拒之外再加一道增量检查：上游可能给同一个号返回多行，真实行数会超过号数
+    assertWithinDatasetLimit(cachedRows.length + rows.length)
     if (i < batches.length - 1) await sleep(300)
   }
 

@@ -1,5 +1,6 @@
 import { and, gte, inArray, lte } from 'drizzle-orm'
 import { getDb, schema } from '../db'
+import { assertWithinDatasetLimit } from './core/datasetLimits'
 import { toCacheRow } from '../imile/stationDayWaybillSync'
 import { loadPriorityClientCodes } from '../priorityClients'
 import {
@@ -94,6 +95,9 @@ export async function queryDispatch24h(
       row.windowRule = resolveDispatch24hWindowRule(row.dataDate, tz, overrides)
     }
     allRows.push(...rows)
+    // 范围可以是多站点+任意长日期区间，不像运单明细查询那样走 registerDataset 那道闸——
+    // 这里必须单独检查，且在循环内尽早检查，超限后不用浪费后面站点的查询
+    assertWithinDatasetLimit(allRows.length)
   }
 
   const supplierUnitIndex = buildSupplierUnitIndex(allStationConfigs)

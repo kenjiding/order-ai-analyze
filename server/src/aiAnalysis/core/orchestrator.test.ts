@@ -1,14 +1,58 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildCapabilityCacheKey,
   createRunBudget,
   evaluateFieldGapVeto,
+  isCacheableCapabilityResult,
   resolveOrchestratorDecision,
   type OrchestratorModelMessage,
   type PendingFieldGap,
 } from './orchestrator'
 
+const datasetResult = (rowCount: number) => ({
+  kind: 'dataset' as const,
+  rows: Array.from({ length: rowCount }, (_, i) => ({ waybillNo: String(i) })),
+  fieldDescriptions: {},
+})
+
+test('isCacheableCapabilityResult：算好的聚合结果（computed）一律缓存', () => {
+  assert.equal(
+    isCacheableCapabilityResult({ kind: 'computed', result: { kind: 'content', content: 'x', caveats: [] } }),
+    true,
+  )
+})
+
+test('isCacheableCapabilityResult：小数据集缓存，大数据集不缓存（JSON 序列化会阻塞事件循环并冲掉 Redis）', () => {
+  assert.equal(isCacheableCapabilityResult(datasetResult(10_000)), true)
+  assert.equal(isCacheableCapabilityResult(datasetResult(10_001)), false)
+})
+
+test('isCacheableCapabilityResult：paused 不缓存（半途暂停的结果不是完整数据）', () => {
+  assert.equal(isCacheableCapabilityResult({ kind: 'paused' }), false)
+})
+
 const capabilityIds = new Set(['dispatch24h', 'supplierConfig'])
+
+test('buildCapabilityCacheKey：同 regionCode 同参数 → 同一个 key（不同用户应该共享）', () => {
+  const a = buildCapabilityCacheKey('SA', false, 'dispatch24h::{}')
+  const b = buildCapabilityCacheKey('SA', false, 'dispatch24h::{}')
+  assert.equal(a, b)
+})
+
+test('buildCapabilityCacheKey：不同 regionCode → 不同 key，不会串台拿到别的州过滤后的结果', () => {
+  const sa = buildCapabilityCacheKey('SA', false, 'dispatch24h::{}')
+  const nsw = buildCapabilityCacheKey('NSW', false, 'dispatch24h::{}')
+  assert.notEqual(sa, nsw)
+})
+
+test('buildCapabilityCacheKey：isSuperAdmin 单独分桶，不跟任何普通州的结果混在一起', () => {
+  const superAdmin = buildCapabilityCacheKey('SA', true, 'dispatch24h::{}')
+  const sa = buildCapabilityCacheKey('SA', false, 'dispatch24h::{}')
+  assert.notEqual(superAdmin, sa)
+  // isSuperAdmin 时传的 regionCode 不影响 key——查的是不过滤的全量，不该按传入的州分桶
+  assert.equal(buildCapabilityCacheKey('SA', true, 'dispatch24h::{}'), buildCapabilityCacheKey('NSW', true, 'dispatch24h::{}'))
+})
 
 test('模型没调用任何工具（纯文本回复）→ clarify', () => {
   const message: OrchestratorModelMessage = { content: '请问你想查哪个站点？' }

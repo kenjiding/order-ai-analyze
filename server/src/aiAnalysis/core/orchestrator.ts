@@ -6,10 +6,12 @@ import { listCapabilities } from '../toolRegistry'
 import type { ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY } from './businessGlossary'
 import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
+import { DatasetTooLargeError } from './datasetLimits'
 import { generateVisualization, pickChartableRows } from './autoVisualize'
 import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
 import { resolveDatasetColumnRefs } from './datasetColumnRef'
 import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
+import { acquireLargeDatasetSlot, isLargeDatasetCapability, releaseLargeDatasetSlot } from './largeDatasetLimiter'
 import { buildCapabilityTool } from './schemaBuilder'
 import { createShortTermCache } from './shortTermCache'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow, wrapUntrustedData } from './trustBoundary'
@@ -17,8 +19,32 @@ import type { AgentRunNotice } from '../agentRunEvents'
 import type { CapabilityDefinition, CapabilityResult, CollectedCapabilityResult } from './capability'
 
 /** 能力调用结果的粗粒度兜底缓存：参数完全一样才命中——跟某个能力自己内部更细粒度的缓存（比如
- * centerWaybillQuery 按单个运单号缓存，能处理参数有重叠但不完全一样的情况）不是一回事，两者互补 */
-const capabilityResultCache = createShortTermCache<CapabilityResult>()
+ * centerWaybillQuery 按单个运单号缓存，能处理参数有重叠但不完全一样的情况）不是一回事，两者互补。
+ * 按 regionCode（+isSuperAdmin）分桶，不按 userId——见 buildCapabilityCacheKey。 */
+const capabilityResultCache = createShortTermCache<CapabilityResult>({ namespace: 'capabilityResult' })
+
+/** supplierConfig/dispatch24h 这类能力的 regionCode/isSuperAdmin 会真实影响返回内容（按州过滤还是
+ * 查全量），这两个参数不在 validated.params 里，必须显式编进 cacheKey，否则不同州的用户会串台拿到
+ * 对方按州过滤后的缓存结果——不能简单按 regionCode 一个维度，isSuperAdmin 查的是不过滤的全量，
+ * 必须单独分桶，不能跟任何一个普通州的结果混在一起。 */
+export function buildCapabilityCacheKey(regionCode: string, isSuperAdmin: boolean, callSignature: string): string {
+  return `${isSuperAdmin ? 'super' : regionCode}::${callSignature}`
+}
+
+/** kind:'dataset' 的结果里带的是全量 rows，大数据集不能进这层缓存：实测 10 万行 JSON.stringify
+ * 要阻塞事件循环约 240ms、产生 90MB 字符串，按 MAX_DATASET_ROWS=50 万推算是约 1.2 秒全阻塞
+ * （同进程其它并发 job 的进度上报一起冻住）+ 几百 MB 瞬时堆峰值，还会一条就吃掉 Redis maxmemory
+ * 的大半、触发 allkeys-lru 把其它有用的缓存全冲掉——跟"把存量挪出 Node 堆"的目的正好相反。
+ * 一万行以内（约 9MB/23ms）很便宜，继续缓存，站点列表/小批量长尾单这类照常受益。
+ * 大数据集不缓存也不会导致重复打下游接口：单次 run 内的重复调用本来就被 calledSignatures 挡掉，
+ * 跨 run 的重复拉取由 centerWaybillQueryTool 按单号的细粒度缓存兜底。 */
+const MAX_CACHEABLE_DATASET_ROWS = 10_000
+
+export function isCacheableCapabilityResult(result: CapabilityResult): boolean {
+  if (result.kind === 'paused') return false
+  if (result.kind === 'computed') return true
+  return result.rows.length <= MAX_CACHEABLE_DATASET_ROWS
+}
 
 /** 一次问答最多调用这么多次能力/analyzeDataset——硬上限，防止死循环/token 爆（仓库规则 6） */
 const MAX_ITERATIONS = 6
@@ -470,51 +496,66 @@ export async function runAgentOrchestrator(
     calledSignatures.add(callSignature)
     if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
 
-    // 同一用户短时间内问到过一模一样的「能力+参数」，直接复用结果，不用重新打一遍下游接口
-    const cacheKey = `${userId}::${callSignature}`
-    const cachedFetch = capabilityResultCache.get(cacheKey)
-    let fetched: CapabilityResult
-    if (cachedFetch) {
-      await emit(`命中缓存，直接复用"${capability.summary ?? capability.description}"的结果…`)
-      fetched = cachedFetch
-    } else {
-      await emit(`正在使用能力：${capability.summary ?? capability.description}`)
-      fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
-      if (fetched.kind !== 'paused') capabilityResultCache.set(cacheKey, fetched)
-    }
-    if (fetched.kind === 'paused') {
-      return { status: 'paused', summary: buildPausedSummary(collected), collected }
-    }
-    if (fetched.kind === 'computed') {
-      collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result })
-      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(fetched.result) })
-    } else {
-      // 注意：存进 registerDataset 的必须是未裁剪的全量 rows——这批数据后面会原样喂给 vm 沙箱做真实统计
-      // 计算（见 analyzeDataset/codeGenReducer），裁剪字段长度会让涉及这些字段的计算结果悄悄算错，
-      // 且不会有任何 caveat 提示。裁剪只能加在"展示给模型看的样例"这一层，下面单独对 sampleRows 处理。
-      const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions)
-      const description = describeDataset(datasetId)
-      // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
-      // 否则模型只是看了样例就直接 finish_answer（小批量查询常见：样例就是全部数据，模型会
-      // 觉得"已经够了"不再调 analyze_dataset），收尾写报告时 collected 是空的，composeFinalReport
-      // 会错误地回答"没有查到任何数据"，明明数据就在模型自己看到的样例里。
-      const caveats = [...(fetched.notes ?? [])]
-      if (description && fetched.rows.length > description.sampleRows.length) {
-        caveats.push(`共 ${fetched.rows.length} 条记录，下面只是样例，完整统计请对 datasetId=${datasetId} 调用 analyze_dataset`)
+    // 同一区域短时间内问到过一模一样的「能力+参数」，直接复用结果，不用重新打一遍下游接口
+    const cacheKey = buildCapabilityCacheKey(regionCode, isSuperAdmin, callSignature)
+    try {
+      const cachedFetch = await capabilityResultCache.get(cacheKey)
+      let fetched: CapabilityResult
+      if (cachedFetch) {
+        await emit(`命中缓存，直接复用"${capability.summary ?? capability.description}"的结果…`)
+        fetched = cachedFetch
+      } else {
+        await emit(`正在使用能力：${capability.summary ?? capability.description}`)
+        // 这5个能力都有可能把大批量原始行搬进内存，单独限流（跟 JOB_WORKER_CONCURRENCY 分开，
+        // 不能让全部并发槛位都在跑大数据集），缓存命中不占用这个名额
+        const useSlot = isLargeDatasetCapability(capability.id)
+        if (useSlot) await acquireLargeDatasetSlot()
+        try {
+          fetched = await capability.fetch(validated.params, regionCode, isSuperAdmin, userId, emit, checkPauseRequested)
+        } finally {
+          if (useSlot) releaseLargeDatasetSlot()
+        }
+        if (isCacheableCapabilityResult(fetched)) await capabilityResultCache.set(cacheKey, fetched)
       }
-      const sanitizedSampleRows = (description?.sampleRows ?? []).map(sanitizeBusinessRow)
-      collected.push({
-        capabilityId: capability.id,
-        glossary: capability.glossary,
-        result: { kind: 'content', content: JSON.stringify(sanitizedSampleRows), caveats },
-        datasetId,
-        fields: Object.keys(description?.fieldDescriptions ?? {}),
-      })
-      conversation.push({
-        role: 'tool',
-        tool_call_id: decision.toolCallId,
-        content: wrapUntrustedData(description ? { ...description, sampleRows: sanitizedSampleRows } : description),
-      })
+      if (fetched.kind === 'paused') {
+        return { status: 'paused', summary: buildPausedSummary(collected), collected }
+      }
+      if (fetched.kind === 'computed') {
+        collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result })
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(fetched.result) })
+      } else {
+        // 注意：存进 registerDataset 的必须是未裁剪的全量 rows——这批数据后面会原样喂给 vm 沙箱做真实统计
+        // 计算（见 analyzeDataset/codeGenReducer），裁剪字段长度会让涉及这些字段的计算结果悄悄算错，
+        // 且不会有任何 caveat 提示。裁剪只能加在"展示给模型看的样例"这一层，下面单独对 sampleRows 处理。
+        const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions)
+        const description = describeDataset(datasetId)
+        // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
+        // 否则模型只是看了样例就直接 finish_answer（小批量查询常见：样例就是全部数据，模型会
+        // 觉得"已经够了"不再调 analyze_dataset），收尾写报告时 collected 是空的，composeFinalReport
+        // 会错误地回答"没有查到任何数据"，明明数据就在模型自己看到的样例里。
+        const caveats = [...(fetched.notes ?? [])]
+        if (description && fetched.rows.length > description.sampleRows.length) {
+          caveats.push(`共 ${fetched.rows.length} 条记录，下面只是样例，完整统计请对 datasetId=${datasetId} 调用 analyze_dataset`)
+        }
+        const sanitizedSampleRows = (description?.sampleRows ?? []).map(sanitizeBusinessRow)
+        collected.push({
+          capabilityId: capability.id,
+          glossary: capability.glossary,
+          result: { kind: 'content', content: JSON.stringify(sanitizedSampleRows), caveats },
+          datasetId,
+          fields: Object.keys(description?.fieldDescriptions ?? {}),
+        })
+        conversation.push({
+          role: 'tool',
+          tool_call_id: decision.toolCallId,
+          content: wrapUntrustedData(description ? { ...description, sampleRows: sanitizedSampleRows } : description),
+        })
+      }
+    } catch (err) {
+      if (!(err instanceof DatasetTooLargeError)) throw err
+      // 查询太大：拒绝 + 明确提示，不做任何截断（规则12 Fail visibly）——截断会让统计结果悄悄算错
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: err.message }) })
+      continue
     }
   }
 

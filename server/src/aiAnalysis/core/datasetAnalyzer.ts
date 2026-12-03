@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { runCodeGenReducer, type CodeGenReducerResult } from '../codeGenReducer'
+import { assertWithinDatasetLimit } from './datasetLimits'
 
 /**
  * 任何能力返回的开放式数据集，登记在这里换一个 datasetId——原始 rows 永远不进模型的对话上下文，
@@ -36,6 +37,7 @@ export function fillMissingFieldDescriptions(rows: Record<string, string>[], fie
 }
 
 export function registerDataset(rows: Record<string, string>[], fieldDescriptions: Record<string, string>, now = Date.now()): string {
+  assertWithinDatasetLimit(rows.length)
   pruneExpired(now)
   const datasetId = randomUUID()
   datasets.set(datasetId, { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now })
