@@ -1,5 +1,6 @@
 /** 自然语言数据分析 agent 的跨工具共享类型 */
 import type { AiVisualization } from '../../../shared/aiAnalysis/visualization'
+import type { AiExportFile } from '../../../shared/aiAnalysis/exportFile'
 
 /**
  * 本轮用过哪些能力/数据集，哪些字段——每条用户消息都是独立一次 orchestrator run，这份结构化溯源
@@ -17,4 +18,6 @@ export type ChatMessage = {
   metadata?: ChatMessageMetadata
   /** 只有 assistant 消息、且这一轮调用过 visualize_dataset 才有 */
   visualization?: AiVisualization
+  /** 只有 assistant 消息、且这一轮调用过 export_dataset 才有 */
+  exportFile?: AiExportFile
 }

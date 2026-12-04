@@ -46,7 +46,9 @@ function prefixExportStep(
 /** 给一批运单号补入站时间——同一区域短时间内问到同一组运单号直接复用（不按 userId 隔离：运单明细内容
  * 跟查询者是谁无关，只按站点/区域权限过滤，同一区域不同用户应该共享）。按单号查对不上站点+日期缓存，不读那份库。
  * value 存成 Record<string,string>（不是 Map）——Map 不能直接 JSON.stringify，这里存进 Redis 前后要转换。 */
-const inboundScanByWaybillNosCache = createShortTermCache<Record<string, string>>({ namespace: 'inboundScanByWaybillNos' })
+const inboundScanByWaybillNosCache = createShortTermCache<Record<string, InboundScanInfo>>({
+  namespace: 'inboundScanByWaybillNos',
+})
 
 export type CenterWaybillQueryParams =
   /** stationCode 可选：提供了能让 2D/3D 入站时间核对更准（到件扫描记录按单个站点查，查错站点会拿到空结果） */
@@ -63,20 +65,40 @@ export function extractUniqueWaybillNosFromInboundRecords(records: Record<string
   return [...new Set(records.map((r) => r.waybillNo?.trim()).filter((no): no is string => !!no))]
 }
 
+/** 按时间范围查入站数据，单次最多支持的天数——iMile 到件扫描导出按天跑，范围太长会把一次查询拖得
+ * 很久、也会让单次返回的运单量失控，必须在喂给上游之前先挡住，不能等查完才在别的闸口被拒 */
+export const MAX_INBOUND_QUERY_DAYS = 7
+
+export type InboundScanInfo = {
+  scanDate: string
+  /** 操作这一单入站扫描的人，也就是分拣员/小工，不是派件司机 */
+  operator: string
+}
+
 /**
- * 纯函数：到件扫描记录 → 每个运单号的入站时间（scanDate）。2D/3D 口径要用"入站时间"而不是派件时间，
- * 同一运单号可能有多条扫描记录（多次经过/重新入站），取最早一条才是真正的"入站时间"。
+ * 纯函数：到件扫描记录 → 每个运单号最早一次入站扫描的信息（时间 + 操作人）。2D/3D 口径要用
+ * "入站时间"而不是派件时间，同一运单号可能有多条扫描记录（多次经过/重新入站），取最早一条才是
+ * 真正的"入站时间"；操作人跟着这条最早记录一起取，代表真正把这个包裹扫描入站的那个人。
  */
-export function buildScanDateLookup(records: Record<string, string>[]): Map<string, string> {
-  const lookup = new Map<string, string>()
+export function buildScanDateLookup(records: Record<string, string>[]): Map<string, InboundScanInfo> {
+  const lookup = new Map<string, InboundScanInfo>()
   for (const record of records) {
     const waybillNo = record.waybillNo?.trim()
     const scanDate = record.scanDate?.trim()
     if (!waybillNo || !scanDate) continue
     const existing = lookup.get(waybillNo)
-    if (!existing || scanDate < existing) lookup.set(waybillNo, scanDate)
+    if (!existing || scanDate < existing.scanDate) {
+      lookup.set(waybillNo, { scanDate, operator: record.operator?.trim() ?? '' })
+    }
   }
   return lookup
+}
+
+/** 纯函数：iMile 接口报错是不是"这个 token 没有这个站点的数据权限"——站点权限由 iMile 接口自己
+ * 管控，不是本系统能绕过或臆测的，命中就该如实告知用户，不能当成"当天没有入站"悄悄吞掉 */
+export function isLikelyImilePermissionDenied(error: { status: number; message: string }): boolean {
+  if (error.status === 401) return true
+  return /unauthorized|无权限|没有权限/i.test(error.message)
 }
 
 /** 没有具体运单号、只给了时间范围：按站点+日期读到件扫描缓存，缺的天（含当天）再导出并写入。 */
@@ -87,8 +109,15 @@ async function resolveFromDateRange(
   /** 协作式暂停标志：这一步本身是个可能耗时很久的导出轮询，必须跟后面的批量详情查询一样能被暂停，
    * 不能让用户点了暂停还是只能干等到轮询超时 */
   checkPauseRequested?: () => Promise<boolean>,
-): Promise<{ waybillNos: string[]; scanDateByWaybillNo: Map<string, string>; paused?: boolean }> {
-  if (await checkPauseRequested?.()) return { waybillNos: [], scanDateByWaybillNo: new Map(), paused: true }
+): Promise<{
+  waybillNos: string[]
+  scanInfoByWaybillNo: Map<string, InboundScanInfo>
+  paused?: boolean
+  /** 命中的话，说明当前 token 大概率没有这个站点的数据权限——不是"当天没有入站"，调用方应该
+   * 直接把这句话当成最终答案告知用户，不能继续往下算成"查到 0 条" */
+  permissionDenied?: string
+}> {
+  if (await checkPauseRequested?.()) return { waybillNos: [], scanInfoByWaybillNo: new Map(), paused: true }
 
   const token = await getGlobalImileToken(userId)
   if (!token) throw new Error('还没有配置 iMile token，请先在"系统设置"里配置好之后再试')
@@ -110,7 +139,14 @@ async function resolveFromDateRange(
       shouldAbort: checkPauseRequested,
     })
     if (!stored.ok) {
-      if (stored.status === POLL_ABORTED_STATUS) return { waybillNos: [], scanDateByWaybillNo: new Map(), paused: true }
+      if (stored.status === POLL_ABORTED_STATUS) return { waybillNos: [], scanInfoByWaybillNo: new Map(), paused: true }
+      if (isLikelyImilePermissionDenied(stored)) {
+        return {
+          waybillNos: [],
+          scanInfoByWaybillNo: new Map(),
+          permissionDenied: `当前账号的 iMile token 没有「${params.stationCode}」这个站点的入站数据权限（接口返回未授权），不是这个站点当天没有包裹，请确认 token 配置或换一个有权限的站点`,
+        }
+      }
       throw new Error(`到件扫描查询${stored.message}`)
     }
   }
@@ -119,7 +155,7 @@ async function resolveFromDateRange(
   if (!records) throw new Error('到件缓存写入后仍缺日期')
   const waybillNos = extractUniqueWaybillNosFromInboundRecords(records)
   await reportSubProgress?.(`拿到 ${waybillNos.length} 个运单号，开始查询运单详情…`)
-  return { waybillNos, scanDateByWaybillNo: buildScanDateLookup(records) }
+  return { waybillNos, scanInfoByWaybillNo: buildScanDateLookup(records) }
 }
 
 /** 用户直接给了运单号：单独查一次这些号的到件扫描记录，只为了拿入站时间（2D/3D 要用），查不到就留空 */
@@ -128,7 +164,7 @@ async function lookupScanDates(
   normalizedToken: string,
   regionCode: string,
   reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
-): Promise<Map<string, string>> {
+): Promise<Map<string, InboundScanInfo>> {
   if (!waybillNos.length) return new Map()
   // 号集本身做哈希再当 key：直接拼接的话 9000 个号就是 120KB 的 key、50 万个号是 6MB 的 key，
   // 每次 get/set 都要把这串发过网络，还要占 Redis 的 key 内存（原来是进程内 Map 的 key，不走网络，
@@ -156,6 +192,7 @@ async function lookupScanDates(
 const FIELD_LABELS: Record<string, string> = {
   ...Object.fromEntries(Object.entries(CENTER_WAYBILL_QUERY_COLUMN_MAP).map(([zh, field]) => [field, zh])),
   scanDate: '入站时间（到件扫描时间），ND 时效的起点',
+  operator: '入站操作人（分拣员/小工，不是派件司机）',
   clientCodeBrand: '平台归属：temu/shein/local/other，已算好',
   deliveryTime: '派件时间（墨尔本本地时间）',
   signDate: '签收时间（墨尔本本地时间）',
@@ -171,6 +208,9 @@ const FIELD_NOTES: Record<string, string> = {
   scanDate:
     '入站时间（到件扫描记录里的扫描时间），不是派件时间——2D/3D/4D/ND 这类时效口径的起点是它；' +
     '查不到对应的到件扫描记录时为空，此时所有以入站时间为起点的时效都判定不了（未知，不代表未达标）',
+  operator:
+    '操作这一单入站扫描（到件扫描）的人员，也就是分拣员/小工的姓名或工号，不是派件司机、也不是最新扫描人（lastScanUserName）——' +
+    '后者可能是后面任何一个阶段的扫描人，只有 operator 对应的是"入站"这一个动作。跟 scanDate 共用同一条入站扫描记录，查不到时为空',
   clientCodeBrand: '按 clientCode 分出的平台归属：temu=命中 Temu 专属 clientCode 名单，shein=命中 Shein 专属 clientCode，local=命中"优先客户配置"（即本地件），other=以上都不是——已经按项目唯一的 shared/clientCode/platformClientCodes 名单判断好，不要自己猜 clientCode 规则',
   deliveryTime: '派件时间，iMile 接口原样返回的墨尔本本地时间字符串——算两个时间点的时间差（比如判断是否<=24小时）可以直接用，但不能当成派件站点的本地时钟时间，各州相对墨尔本有时差',
   signDate: '签收时间，同 deliveryTime，是墨尔本本地时间字符串，不是派件站点本地时间',
@@ -286,9 +326,20 @@ export function validateCenterWaybillQueryParams(rawArgs: unknown): CapabilityPa
           '先用 stationQuery 核对清楚要查的是哪个站点',
       }
     }
+    const startDate = args.startDate.trim()
+    const endDate = args.endDate.trim()
+    const spanDays = enumerateDates(startDate, endDate).length
+    if (spanDays > MAX_INBOUND_QUERY_DAYS) {
+      return {
+        ok: false,
+        error:
+          `按时间范围查入站数据一次最多支持 ${MAX_INBOUND_QUERY_DAYS} 天，当前请求跨度 ${spanDays} 天——数据量太大，` +
+          '请提醒用户由于数据量巨大一次最多只能分析一周的数据，缩小到 7 天以内，或分成多段按周分别查询后再汇总',
+      }
+    }
     return {
       ok: true,
-      params: { mode: 'dateRange', startDate: args.startDate.trim(), endDate: args.endDate.trim(), stationCode: rawStationCode } satisfies CenterWaybillQueryParams,
+      params: { mode: 'dateRange', startDate, endDate, stationCode: rawStationCode } satisfies CenterWaybillQueryParams,
     }
   }
   return { ok: false, error: '需要提供具体的运单号（waybillNos），或者明确的时间范围（startDate/endDate），二者至少要有一个' }
@@ -298,7 +349,7 @@ export function validateCenterWaybillQueryParams(rawArgs: unknown): CapabilityPa
  * 这样某一批中途暂停/失败时，前面已经下载成功的批次不会被一起丢掉（见仓库规则 6：失败要可见，不能把已完成的工作静默丢弃） */
 async function computeAndCacheBatchRows(
   batchRows: Record<string, string>[],
-  scanDateByWaybillNo: Map<string, string>,
+  scanInfoByWaybillNo: Map<string, InboundScanInfo>,
   fallbackRegionCode: string,
 ): Promise<CachedWaybillRow[]> {
   const [stationTzLookup, priorityClientCodes] = await Promise.all([
@@ -307,15 +358,17 @@ async function computeAndCacheBatchRows(
   ])
   const fallbackTz = resolveRegionTz(fallbackRegionCode)
   // 这里只做"取数 + 数据准备"，不做任何业务判定：
-  // - scanDate 是另一次 iMile 导出接口的产物（运单明细列里没有入站时间），模型拿不到，必须在这里补齐
+  // - scanDate/operator 是另一次 iMile 导出接口的产物（运单明细列里没有），模型拿不到，必须在这里补齐
   // - xxxLocal 是时区换算，tz 要查"站点→州"映射，属于数据准备
   // - clientCodeBrand 是按配置名单（编译期常量 + DB 优先客户表）给行打标，模型手里没有这份名单
   // 达标/时效这类业务公式**不在这里算**，它们是 core/businessGlossary.ts 里的口径，由模型按口径现场写代码算
   const preparedRows: CachedWaybillRow[] = batchRows.map((row) => {
     const tz = stationTzLookup.get(row.dispatchStation?.trim() ?? '') ?? fallbackTz
+    const scanInfo = scanInfoByWaybillNo.get(row.waybillNo?.trim() ?? '')
     return {
       ...row,
-      scanDate: scanDateByWaybillNo.get(row.waybillNo?.trim() ?? '') ?? '',
+      scanDate: scanInfo?.scanDate ?? '',
+      operator: scanInfo?.operator ?? '',
       clientCodeBrand: classifyClientCodeBrand(row.clientCode, priorityClientCodes),
       deliveryTimeLocal: row.deliveryTime?.trim() ? localDateTimeInTz(iMileStrToMs(row.deliveryTime), tz) : '',
       signDateLocal: row.signDate?.trim() ? localDateTimeInTz(iMileStrToMs(row.signDate), tz) : '',
@@ -336,19 +389,20 @@ async function fetchCenterWaybillRows(
   reportSubProgress?: (notice: AgentRunNotice) => Promise<void>,
   /** 协作式暂停标志：每一批开始前、以及导出轮询的每个 tick 都会检查一次 */
   checkPauseRequested?: () => Promise<boolean>,
-): Promise<{ rows: CachedWaybillRow[]; requestedWaybillNos: string[]; paused?: boolean }> {
+): Promise<{ rows: CachedWaybillRow[]; requestedWaybillNos: string[]; paused?: boolean; permissionDenied?: string }> {
   let waybillNos: string[]
-  // dateRange 模式本来就要先查一遍到件扫描记录拿运单号，入站时间（scanDate）顺手一起拿了，不用再查一次；
-  // waybillNos 模式（用户直接给号）还没查过到件扫描，入站时间留空，等拿到 missingNos 后单独查一次（见下）
-  let scanDateByWaybillNo: Map<string, string>
+  // dateRange 模式本来就要先查一遍到件扫描记录拿运单号，入站时间/操作人顺手一起拿了，不用再查一次；
+  // waybillNos 模式（用户直接给号）还没查过到件扫描，这些信息留空，等拿到 missingNos 后单独查一次（见下）
+  let scanInfoByWaybillNo: Map<string, InboundScanInfo>
   if (typedParams.mode === 'waybillNos') {
     waybillNos = typedParams.waybillNos
-    scanDateByWaybillNo = new Map()
+    scanInfoByWaybillNo = new Map()
   } else {
     const resolved = await resolveFromDateRange(typedParams, userId, reportSubProgress, checkPauseRequested)
     if (resolved.paused) return { rows: [], requestedWaybillNos: [], paused: true }
+    if (resolved.permissionDenied) return { rows: [], requestedWaybillNos: [], permissionDenied: resolved.permissionDenied }
     waybillNos = resolved.waybillNos
-    scanDateByWaybillNo = resolved.scanDateByWaybillNo
+    scanInfoByWaybillNo = resolved.scanInfoByWaybillNo
   }
   const uniqueNos = [...new Set(waybillNos.filter((no) => no.trim().length > 0))]
   if (!uniqueNos.length) return { rows: [], requestedWaybillNos: [] }
@@ -378,7 +432,7 @@ async function fetchCenterWaybillRows(
   const normalizedToken = normalizeImileToken(token)
 
   if (typedParams.mode === 'waybillNos') {
-    scanDateByWaybillNo = await lookupScanDates(missingNos, normalizedToken, fallbackRegionCode, reportSubProgress)
+    scanInfoByWaybillNo = await lookupScanDates(missingNos, normalizedToken, fallbackRegionCode, reportSubProgress)
   }
 
   const { startTime, endTime } = wideSearchWindow()
@@ -405,7 +459,7 @@ async function fetchCenterWaybillRows(
       throw new Error(`中心运单查询${result.message}`)
     }
     // 这一批算好、缓存好才算数——下一批万一超时/被暂停，这一批已经落地的结果不会被一起丢掉
-    rows.push(...(await computeAndCacheBatchRows(result.rows, scanDateByWaybillNo, fallbackRegionCode)))
+    rows.push(...(await computeAndCacheBatchRows(result.rows, scanInfoByWaybillNo, fallbackRegionCode)))
     // 上面按号数的早拒之外再加一道增量检查：上游可能给同一个号返回多行，真实行数会超过号数
     assertWithinDatasetLimit(cachedRows.length + rows.length)
     if (i < batches.length - 1) await sleep(300)
@@ -427,9 +481,18 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     '支持两种问法：1) 用户点名了具体运单号；2) 用户没给具体运单号、只给了时间范围/日期，会先按时间范围查' +
     '到件扫描记录拿到原始运单号，再查详情——这种按时间范围查的问法必须同时给出 stationCode（候选名单见本次调用的' +
     '参数 schema），到件扫描记录这个上游接口本身是按单个站点查的，不给站点就没法确定查哪个站点，不能只给时间范围。' +
+    '"全澳"的入站数据指 Sydney Center / Melbourne Center / Adelaide Center / Perth Center / Brisbane Center 这 5 个' +
+    '中心站点的入站数据合集；用户说"悉尼/墨尔本/阿德莱德/珀斯/布里斯班的数据"指的就是对应那一个 center 站点的入站数据，' +
+    '不是同名的派件网点（DS）。这 5 个站点的真实 stationCode 要先用 stationQuery 核对，不能自己编；按时间范围查一次只能' +
+    '查一个站点，问全澳/多个城市要对这 5 个站点分别各调一次本能力再把结果汇总，不能只调一次当成全澳数据。' +
+    '按时间范围查一次最多支持 7 天，超过会被拒绝并提示——范围更长时要主动提醒用户"由于数据量巨大一次最多只能分析' +
+    '一周的数据"，并分成多段按周分别查询再汇总，不要连续替用户发起几十次调用。' +
+    'iMile 接口本身按 token 控制站点数据权限：如果某个站点查不到数据、或者接口报未授权/401，大概率是当前账号' +
+    '没有这个站点的权限，不是这个站点当天真的没有包裹，要如实告知用户是权限问题，不要编造"查无记录"之类的结论。' +
     '返回的是原始数据集，字段多、问法开放，拿到结果后要用 analyze_dataset 对这批数据做具体提问才能回答用户的问题。',
   glossary: {
     scanDate: '入站时间，来自到件扫描记录；查不到对应记录时为空。以入站时间为起点的时效口径（2D/3D/4D/ND）都用它',
+    operator: '入站操作人，也就是扫描这个包裹入站的分拣员/小工，不是派件司机，也不是最新扫描人（lastScanUserName）',
     deliveryTimeLocal: '派件时间，已按派件网点所在州的时区从墨尔本时间换算成当地时间；判断"几点前/几点后"这类时钟问法要用它',
     signDateLocal: '签收时间，同 deliveryTimeLocal，已换算成当地时间',
     clientCodeBrand: '按 clientCode 分出的平台归属：temu/shein/local（本地件）/other，已经按项目唯一的 clientCode 名单判断好',
@@ -510,10 +573,11 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     // 这是 iMile 请求头统一封装的"全局参数槽"（AsyncLocalStorage，见 imile/shared.ts 的
     // runWithImileHubcode/getRequestImileHubcode），下游任意一层 iMile 调用取 hubcode 都会自动拿到
     // 这个值，不需要再逐层显式传参；没给 stationCode（纯按运单号查）就不设，走原来的默认行为
-    const { rows, requestedWaybillNos, paused } = typedParams.stationCode
+    const { rows, requestedWaybillNos, paused, permissionDenied } = typedParams.stationCode
       ? await runWithImileHubcode(typedParams.stationCode, run)
       : await run()
     if (paused) return { kind: 'paused' }
+    if (permissionDenied) return { kind: 'computed', result: { kind: 'content', content: permissionDenied, caveats: [] } }
 
     const foundNos = new Set(rows.map((r) => r.waybillNo))
     const notFound = requestedWaybillNos.filter((no) => !foundNos.has(no))

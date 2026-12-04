@@ -1,11 +1,13 @@
 import { backendFetch } from './httpClient'
 import { getApiBaseUrl } from '../utils/apiBaseUrl'
 import type { AiVisualization } from '../../shared/aiAnalysis/visualization'
+import type { AiExportFile } from '../../shared/aiAnalysis/exportFile'
 
 export type ChatMessage = {
   role: 'user' | 'assistant'
   content: string
   visualization?: AiVisualization
+  exportFile?: AiExportFile
 }
 
 export type AgentRunTick = { at: string; label: string }
@@ -32,6 +34,7 @@ export type AgentRunArtifact =
       report: string
       results: Array<{ capabilityId: string; glossary: Record<string, string>; result: ToolRunResult }>
       visualization?: AiVisualization
+      exportFile?: AiExportFile
     }
   | { status: 'clarify'; question: string }
   | { status: 'unsupported'; message: string }

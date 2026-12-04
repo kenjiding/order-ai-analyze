@@ -59,6 +59,11 @@ test('analyzeDataset：compute 型口径算完后把逐单判定回写进数据�
   const result = await analyzeDataset(datasetId, '按供应商拆分达标率', undefined, metricDefinition)
   assert.equal(result.ok, true)
   assert.equal(result.ok && result.computedField, 'metricVerdict')
+  assert.ok(
+    result.ok && typeof result.result === 'object' && result.result !== null && !('perRow' in result.result),
+    'perRow 已经回写进数据集了，不该再原样留在返回给模型的结果里——数据量大的时候这会让 token 跟着输入行数等比例爆炸',
+  )
+  assert.deepEqual(result.ok && result.result, { met: 1, unmet: 1, unknown: 0, total: 2, rate: 0.5 }, '去掉 perRow 之外的字段原样保留')
   const description = describeDataset(datasetId)
   assert.deepEqual(
     description?.sampleRows.map((r) => r.metricVerdict),
@@ -67,6 +72,12 @@ test('analyzeDataset：compute 型口径算完后把逐单判定回写进数据�
   )
   assert.ok(description?.fieldDescriptions.metricVerdict?.includes('判定'))
 })
+
+// 注：codegen（没有 metricDefinition.compute）那条路径算完也会走同一个 finalizeAnalyzedResult——
+// 两个分支在 analyzeDataset 里汇到同一次调用，这一点由代码结构保证，不单独补一个 mock 测试去验证
+// runCodeGenReducer 的返回值：node:test 的 mock.method 改不动真 ESM 模块的具名导出（不可重新定义），
+// 为了测这一条硬改生产代码的依赖注入方式不值得，上面这条 compute 路径的测试已经把
+// finalizeAnalyzedResult 的实际行为（去掉 perRow、写回 metricVerdict）覆盖到了。
 
 test('getDatasetColumn：数据集不存在/过期返回 undefined', () => {
   assert.equal(getDatasetColumn('not-a-real-id', 'waybillNo'), undefined)

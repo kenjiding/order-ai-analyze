@@ -109,6 +109,22 @@ export function getDatasetColumn(datasetId: string, field: string, now = Date.no
   return entry.rows.map((row) => row[field] ?? '')
 }
 
+/**
+ * 给"导出数据集到文件"用（见 datasetExport.ts）：拿全量 rows 原样写文件——跟 getDatasetColumn 一样
+ * 不经过模型的上下文，区别是这次要的是整批行，不是单独一列。
+ */
+export function getDatasetRows(datasetId: string, now = Date.now()): Record<string, string>[] | undefined {
+  return getDataset(datasetId, now)?.rows
+}
+
+/**
+ * 给"导出数据集到文件"用（见 datasetExport.ts）：取这个数据集的字段说明，生成语意化的表头，
+ * 而不是让原始字段名（codegen 现场起的字段名、或者上游接口的英文字段名）原样变成用户看到的表头。
+ */
+export function getDatasetFieldDescriptions(datasetId: string, now = Date.now()): Record<string, string> | undefined {
+  return getDataset(datasetId, now)?.fieldDescriptions
+}
+
 export type AnalyzeDatasetResult =
   /** code 是实际算出这个结果的那段代码，往上带给调用方留档（见 codeGenReducer.ts 的 CodeGenReducerResult） */
   | { ok: true; result: unknown; code: string; computedField?: string }
@@ -116,15 +132,37 @@ export type AnalyzeDatasetResult =
 
 /**
  * compute 算出的 perRow（{运单号: 'Y'|'N'|''}）回写进这份数据集的每一行，让"要不要按某个维度拆分"
- * 这件事可以留给后续一次开放式 analyze_dataset（不填 metricTerm）用这个字段分组统计——判定结果已经是
- * 确定性函数算好的，不需要也不该让模型重新发明一遍口径，只是统计维度模型可以自己定（按供应商/站点/日期…）。
- * 没有这一步的话，compute 型口径只能回答整体汇总，回答不了"各供应商分别是多少"这类问法（真实反馈：
+ * 这件事可以留给后续一次开放式 analyze_dataset（不填 metricTerm）用这个字段分组统计——判定结果已经
+ * 算好了，不需要也不该让模型重新发明一遍口径，只是统计维度模型可以自己定（按供应商/站点/日期…）。
+ * 没有这一步的话，口径类问法只能回答整体汇总，回答不了"各供应商分别是多少"这类问法（真实反馈：
  * 问"ADL DS 各供应商 11点出仓率"只拿到整体 98.81%，答不出按供应商拆分）。
  */
 const METRIC_VERDICT_FIELD = 'metricVerdict'
 
 function isRateResult(value: unknown): value is { perRow: Record<string, string> } {
   return typeof value === 'object' && value !== null && 'perRow' in value && typeof (value as { perRow: unknown }).perRow === 'object'
+}
+
+/**
+ * 答案本该是跟输入行数无关的小结果，不能因为"答案里顺手打包了每一行的判定"就跟着数据集等比例变大——
+ * 30 万行的数据集，compute/codegen 两条路径按 RATE_OUTPUT_SHAPE 的约定都会算出一个带全量 perRow 的
+ * 对象，这个 perRow 回写进数据集当 metricVerdict 之后就该从"要交给模型看的答案"里去掉：模型回答
+ * "整体是多少"不需要看每一单，回答"按供应商拆分"靠的是服务端沙箱再按 metricVerdict 分组算，同样不
+ * 经过模型的上下文——perRow 唯一的消费者是这个函数自己（回写用）和 metricEval 的离线逐单核对（那边
+ * 直接调 runCodeGenReducer，不经过这个函数，不受影响）。
+ *
+ * 在 compute 和模型现场写代码（codegen）两条路径算完之后统一做这一步，不是分别在两条路径里各补一次
+ * ——两条路径共用同一份 RATE_OUTPUT_SHAPE 输出约定，"答案该砍掉 perRow"也该是同一条规则管，不能一条
+ * 路径改了、另一条还在裸传全量。
+ */
+function finalizeAnalyzedResult(entry: DatasetEntry, result: unknown): { result: unknown; computedField?: string } {
+  if (!isRateResult(result)) return { result }
+  for (const row of entry.rows) row[METRIC_VERDICT_FIELD] = result.perRow[row.waybillNo?.trim() ?? ''] ?? ''
+  entry.fieldDescriptions[METRIC_VERDICT_FIELD] =
+    '刚才这次 analyze_dataset 按口径算出的逐单判定（"Y"达标/"N"未达标/""判定不了）——只对最近一次算的那条口径有效，' +
+    '换一条口径会被覆盖。要按某个维度（供应商/站点/日期…）拆分这个达标率，直接拿这个字段分组统计，不要重新推导判定规则。'
+  const { perRow, ...resultWithoutPerRow } = result as { perRow: Record<string, string> } & Record<string, unknown>
+  return { result: resultWithoutPerRow, computedField: METRIC_VERDICT_FIELD }
 }
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
@@ -137,26 +175,25 @@ export async function analyzeDataset(
 ): Promise<AnalyzeDatasetResult> {
   const entry = getDataset(datasetId)
   if (!entry) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
-  // 口径填了 compute：直接用这个确定性函数算，模型不参与，不打 LLM
+
+  let rawResult: unknown
+  let code = ''
   if (metricDefinition?.compute) {
-    const result = metricDefinition.compute(entry.rows)
-    if (isRateResult(result)) {
-      for (const row of entry.rows) row[METRIC_VERDICT_FIELD] = result.perRow[row.waybillNo?.trim() ?? ''] ?? ''
-      entry.fieldDescriptions[METRIC_VERDICT_FIELD] =
-        '刚才这次 analyze_dataset 按口径算出的逐单判定（"Y"达标/"N"未达标/""判定不了）——只对最近一次算的那条口径有效，' +
-        '换一条口径会被覆盖。要按某个维度（供应商/站点/日期…）拆分这个达标率，直接拿这个字段分组统计，不要重新推导判定规则。'
-      return { ok: true, result, code: '', computedField: METRIC_VERDICT_FIELD }
-    }
-    return { ok: true, result, code: '' }
+    // 口径填了 compute：直接用这个确定性函数算，模型不参与，不打 LLM
+    rawResult = metricDefinition.compute(entry.rows)
+  } else {
+    const generated: CodeGenReducerResult = await runCodeGenReducer(
+      question,
+      entry.rows,
+      entry.fieldDescriptions,
+      emit,
+      metricDefinition ? renderMetricDefinition(metricDefinition) : undefined,
+    )
+    if (!generated.ok) return { ok: false, error: generated.error, missingFields: generated.missingFields }
+    rawResult = generated.result
+    code = generated.code
   }
-  const generated: CodeGenReducerResult = await runCodeGenReducer(
-    question,
-    entry.rows,
-    entry.fieldDescriptions,
-    emit,
-    metricDefinition ? renderMetricDefinition(metricDefinition) : undefined,
-  )
-  return generated.ok
-    ? { ok: true, result: generated.result, code: generated.code }
-    : { ok: false, error: generated.error, missingFields: generated.missingFields }
+
+  const { result, computedField } = finalizeAnalyzedResult(entry, rawResult)
+  return { ok: true, result, code, computedField }
 }

@@ -150,13 +150,14 @@ function MenuPermissionsGroupedSection({
 }) {
   const { t: tp } = useTranslation('permission')
   const { t: tm } = useTranslation('menu')
+  const { t: tc } = useTranslation('common')
   const { t } = useTranslation('systemUsers')
   const labelFor = (item: PermissionDefinition) => tp(item.key, { defaultValue: item.label })
 
   const groups = useMemo(() => {
     const groupDefs = getMenuGroupDefs()
     const permByKey = new Map(menuPermissions.map((p) => [p.key, p]))
-    return groupDefs
+    const grouped = groupDefs
       .map((def) => ({
         ...def,
         items: def.permissionKeys.flatMap((key) => {
@@ -165,6 +166,19 @@ function MenuPermissionsGroupedSection({
         }),
       }))
       .filter((g) => g.items.length > 0)
+
+    // 顶栏入口（如 AI 数据分析）没有侧边栏项，分组表覆盖不到，单独归到「其他」
+    const placed = new Set(grouped.flatMap((g) => g.items.map((item) => item.key)))
+    const ungrouped = menuPermissions.filter((item) => !placed.has(item.key))
+    if (ungrouped.length > 0) {
+      grouped.push({
+        id: '__other__',
+        label: '',
+        permissionKeys: ungrouped.map((item) => item.key),
+        items: ungrouped,
+      })
+    }
+    return grouped
   }, [menuPermissions])
 
   const selectedCount = menuPermissions.filter((item) => value.includes(item.key)).length
@@ -228,7 +242,7 @@ function MenuPermissionsGroupedSection({
             <div key={group.id}>
               <div className="mb-2.5 flex items-center gap-2">
                 <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500">
-                  {tm(`groups.${group.id}`, { defaultValue: group.label })}
+                  {group.id === '__other__' ? tc('other') : tm(`groups.${group.id}`, { defaultValue: group.label })}
                 </span>
                 <div className="flex-1 border-t border-slate-200" />
                 <span className="shrink-0 text-[11px] text-slate-400">

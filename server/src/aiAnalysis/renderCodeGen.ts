@@ -1,6 +1,7 @@
-import { createDeepSeekClient } from '../openaiClient'
+import { createAiAnalysisCompletion, createAiAnalysisLlm } from './llmClient'
 import { extractCode } from './codeGenReducer'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow } from './core/trustBoundary'
+import { SANDBOX_STYLE_CSS, SANDBOX_LAYOUT_HELPER_JS } from '../../../shared/aiAnalysis/sandboxTheme'
 
 /** 1 次首发 + 最多 2 次带报错重写，跟 codeGenReducer 同一个节流约定（规则 6） */
 const MAX_ATTEMPTS = 3
@@ -32,6 +33,18 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
       '不允许发起任何网络请求（fetch/XHR/WebSocket 等）——这些能力在运行环境里本来就不可用，调用了也只会报错。',
     '4. 根据用户想要的效果和数据本身的特点（维度多少、是不是时间序列、数值量级差异大不大等）自己判断最合适的' +
       '图表类型/布局，不要生搬硬套固定模板，也不要盲目加不必要的装饰。',
+    '容器已经预置了下面这套跟产品界面一致的样式（CSS 变量 + 几个现成类名），做表格/卡片/文字排版时必须优先' +
+      '复用这些，不允许自己发明颜色或者凑一套新的视觉风格——这是实测出现过的真实问题：不给规范的话，每次生成' +
+      '的可视化配色、间距、字号都不一样，跟界面其余部分完全不协调。.aiviz-card 是卡片容器，.aiviz-grid 是' +
+      '自动换行的横向卡片/指标布局（放多个 .aiviz-card 或指标块进去，容器窄了自动折行），.aiviz-kpi-label/' +
+      '.aiviz-kpi-value 是指标名/指标值的文字样式，.aiviz-table 配合 th/td 是表格样式。这套类名以外需要的样式' +
+      '可以自己补充（比如某个数值要额外强调），但颜色必须用下面列出的 CSS 变量，不允许写死跟这套配色无关的' +
+      '任意十六进制颜色；用 G2 画图时，图形的颜色（interval/line 等的 style 里的 fill/stroke）同样必须用下面' +
+      'var(--admin-accent) 对应的实际色值 #2f8f87（G2 的 style 配置不支持直接写 CSS 变量，所以图表颜色要用' +
+      '这个固定色值本身，不是业务数据，不受"不能硬编码数值"的限制），需要多个系列区分颜色时在它附近选深浅/' +
+      '色相相近的颜色，不要用跟界面风格无关的鲜艳色；container 本身已经留了 12px 内边距（见下面 #root 的' +
+      '样式），不需要自己再给最外层加一圈 padding，否则会跟这层内边距叠加，内容区显得过分局促：\n\n' +
+      SANDBOX_STYLE_CSS,
     '5. 做好空数据/异常数据的兜底（比如某个数值字段转换失败就跳过那一行，而不是让整个函数抛出异常），但不要' +
       '悄悄吞掉明显的数据缺口。',
     '6. 必须做自适应：container 的实际宽高由外层页面决定，同一份代码可能在一个很窄的小卡片里渲染，也可能' +
@@ -39,6 +52,22 @@ function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows
       '用 G2 时必须传 autoFit: true（已经在上面示例里写了），让图表自动跟随 container 的实际宽高、容器大小变化' +
       '时自动重新布局；自己写 HTML/CSS 时一律用 width:100%/height:100%、flex/grid 等相对单位撑满 container，' +
       '文字/表格允许换行或出现横向滚动，不要用固定 px 宽度导致在窄容器里被截断、在宽容器里却留一大块空白。',
+    '7. 如果同一个回答里既要画图又要配一张明细表格/其他说明文字这种"同一屏里纵向堆叠多个区块"的情况，' +
+      '必须用全局已提供的 AiVizLayout.stack(container, sections) 拿到每个区块各自的容器，不允许自己手写' +
+      'flex/height 去拼这种布局，更不允许用 position:absolute 让某个区块"撑满父级"——这是实测反复出现的真实' +
+      'bug：G2 的 autoFit 画布内部就是用 position:absolute 撑满离它最近的、有显式高度的祖先来跟踪尺寸的，' +
+      '如果图表自己的容器 div 没有显式高度（比如只是个普通 div，后面紧跟着一个表格 div），这个 div 会因为' +
+      '"唯一的子元素是绝对定位的"而被浏览器判定内容高度为 0，表格就会从这个 0 高度的位置起排版，而图表的' +
+      '画布本身却越过了这层父级、撑满了再上一层真正有高度的祖先——两者会完全重叠在一起（图表和表格的文字' +
+      '糊在一起看不清）。AiVizLayout.stack 内部已经用正确的 flex 布局解决了这个问题，用法：' +
+      "var slots = AiVizLayout.stack(container, [{ flex: '2 1 0' }, { flex: '1 1 0', scroll: true }])（" +
+      'sections 数组每一项对应一个纵向区块，按给定的 flex 比例分配高度，scroll:true 的区块内容超出会自己' +
+      '出现滚动条，不会被截断或者溢出到下一个区块），返回的 slots 数组按顺序对应每个区块的容器，' +
+      "把 chart 的 container 换成 slots[0]（new G2.Chart({ container: slots[0], autoFit: true })），" +
+      "表格之类的内容写进 slots[1]（slots[1].innerHTML = '<table class=\"aiviz-table\">...</table>'）。" +
+      '只有一张图或者只有一个表格/卡片区块、不需要跟别的区块堆叠展示时，直接用 container 本身即可，不需要' +
+      '调用 AiVizLayout.stack。源码（仅供参考，不需要照抄，直接按上面的用法调用即可）：\n\n' +
+      SANDBOX_LAYOUT_HELPER_JS,
   ].join('\n\n')
 }
 
@@ -96,10 +125,7 @@ export async function runRenderCodeGen(
   fieldDescriptions: Record<string, string>,
   emit?: (label: string) => Promise<void>,
 ): Promise<RenderCodeGenResult> {
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
-  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
-  const client = createDeepSeekClient(apiKey)
-  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
+  const llm = createAiAnalysisLlm()
   const sampleRows = rows.slice(0, 3)
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
@@ -115,7 +141,7 @@ export async function runRenderCodeGen(
     } else {
       await emit?.('正在编写可视化代码…')
     }
-    const completion = await client.chat.completions.create({ model, temperature: 0.3, messages })
+    const completion = await createAiAnalysisCompletion(llm, { temperature: 0.3, messages })
     const code = extractCode(completion.choices[0]?.message.content ?? '')
     messages.push({ role: 'assistant', content: code })
 

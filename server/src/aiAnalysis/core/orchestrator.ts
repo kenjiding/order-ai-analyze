@@ -1,5 +1,5 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions'
-import { createDeepSeekClient } from '../../openaiClient'
+import { createAiAnalysisCompletion, createAiAnalysisLlm } from '../llmClient'
 import { buildLlmContext } from '../contextManager'
 import { composeFinalReport } from '../reportGenerator'
 import { listCapabilities } from '../toolRegistry'
@@ -11,10 +11,12 @@ import {
   verifyAuthoritativeInputs,
   type RunDataset,
 } from './capabilityClaims'
-import { analyzeDataset, describeDataset, getDatasetColumn, hydrateDatasets, registerDataset } from './datasetAnalyzer'
+import { analyzeDataset, describeDataset, fillMissingFieldDescriptions, getDatasetColumn, hydrateDatasets, registerDataset } from './datasetAnalyzer'
+import { exportDatasetToFile } from './datasetExport'
 import { DatasetTooLargeError } from './datasetLimits'
-import { generateVisualization, pickChartableRows } from './autoVisualize'
+import { extractRowsLabels, generateVisualization, pickChartableRows, toStringRows, tryExtractChartableRows } from './autoVisualize'
 import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
+import type { AiExportFile } from '../../../../shared/aiAnalysis/exportFile'
 import { resolveDatasetColumnRefs } from './datasetColumnRef'
 import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
 import { acquireLargeDatasetSlot, isLargeDatasetCapability, releaseLargeDatasetSlot } from './largeDatasetLimiter'
@@ -95,13 +97,14 @@ function logPromptSizeTelemetry(
 }
 
 export type AgentRunArtifact =
-  | { status: 'done'; report: string; results: CollectedCapabilityResult[]; visualization?: AiVisualization }
+  | { status: 'done'; report: string; results: CollectedCapabilityResult[]; visualization?: AiVisualization; exportFile?: AiExportFile }
   | { status: 'clarify'; question: string }
   | { status: 'unsupported'; message: string }
   /** 用户主动点了暂停：跟 done 一样是正常收尾（job 仍然是 succeeded），collected 带出去给下一轮继续用 */
   | { status: 'paused'; summary: string; collected: CollectedCapabilityResult[] }
 
 const ANALYZE_DATASET_FN = 'analyze_dataset'
+const EXPORT_DATASET_FN = 'export_dataset'
 const FINISH_ANSWER_FN = 'finish_answer'
 const ASK_USER_FN = 'ask_user'
 const REPORT_UNSUPPORTED_FN = 'report_unsupported'
@@ -117,7 +120,10 @@ const ANALYZE_DATASET_TOOL: ChatCompletionTool = {
     parameters: {
       type: 'object',
       properties: {
-        datasetId: { type: 'string', description: '之前某次能力调用结果里给的 datasetId' },
+        datasetId: {
+          type: 'string',
+          description: '之前某次能力调用或 analyze_dataset 分析结果里给的 datasetId',
+        },
         question: { type: 'string', description: '要在这批数据上回答的具体问题' },
         metricTerm: {
           type: 'string',
@@ -128,6 +134,36 @@ const ANALYZE_DATASET_TOOL: ChatCompletionTool = {
         },
       },
       required: ['datasetId', 'question'],
+    },
+  },
+}
+
+const EXPORT_DATASET_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: EXPORT_DATASET_FN,
+    description:
+      '用户明确要"导出/下载"某批数据（比如"导出这批运单明细""把不达标的订单号导出给我"）时调用，把数据集生成一个文件，' +
+      '聊天里给用户一个下载链接——不要为了"导出"这个需求去念一长串订单号或者自己拼表格，数据本来就在数据集里，直接导出成文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        datasetId: {
+          type: 'string',
+          description:
+            '之前某次能力调用或 analyze_dataset 分析结果里给的 datasetId——用户要导出的是分析/统计结果' +
+            '（比如拆分出来的那张表）还是原始明细，决定填哪一个，不要图省事总是填最早拿到的那个',
+        },
+        label: { type: 'string', description: '给这次导出起一个简短的中文说明（会出现在下载文件名里），比如"GG137不达标运单"' },
+        filterField: {
+          type: 'string',
+          description:
+            '只导出满足某个字段等于某个值的那部分行时填这个字段名（比如 metricVerdict、courierVendor）——只支持简单等值筛选，' +
+            '更复杂的筛选条件先用 analyze_dataset 把符合条件的运单号集合问清楚再决定怎么导出。不筛就不填，导出整批。',
+        },
+        filterValue: { type: 'string', description: '配合 filterField 一起填，要筛选成的那个值' },
+      },
+      required: ['datasetId', 'label'],
     },
   },
 }
@@ -197,6 +233,7 @@ export async function buildOrchestratorToolSchemas(
   return [
     ...(await Promise.all(capabilities.map(async (c) => buildCapabilityTool(c, await loadCandidates(c))))),
     ANALYZE_DATASET_TOOL,
+    EXPORT_DATASET_TOOL,
     FINISH_ANSWER_TOOL,
     ASK_USER_TOOL,
     REPORT_UNSUPPORTED_TOOL,
@@ -216,6 +253,7 @@ export type OrchestratorModelMessage = {
 export type OrchestratorDecision =
   | { action: 'call_capability'; toolCallId: string; capabilityId: string; rawArgs: unknown }
   | { action: 'analyze_dataset'; toolCallId: string; datasetId: string; question: string; metricTerm?: string }
+  | { action: 'export_dataset'; toolCallId: string; datasetId: string; label: string; filterField?: string; filterValue?: string }
   | { action: 'finish_answer'; toolCallId: string }
   | { action: 'ask_user'; toolCallId: string; question: string }
   | { action: 'report_unsupported'; toolCallId: string; reason: string }
@@ -292,6 +330,16 @@ export function resolveOrchestratorDecision(
       datasetId: typeof args.datasetId === 'string' ? args.datasetId : '',
       question: typeof args.question === 'string' ? args.question : '',
       metricTerm: typeof args.metricTerm === 'string' && args.metricTerm.trim() ? args.metricTerm.trim() : undefined,
+    }
+  }
+  if (fn.name === EXPORT_DATASET_FN) {
+    return {
+      action: 'export_dataset',
+      toolCallId: toolCall.id,
+      datasetId: typeof args.datasetId === 'string' ? args.datasetId : '',
+      label: typeof args.label === 'string' && args.label.trim() ? args.label.trim() : '导出数据',
+      filterField: typeof args.filterField === 'string' && args.filterField.trim() ? args.filterField.trim() : undefined,
+      filterValue: typeof args.filterValue === 'string' ? args.filterValue : undefined,
     }
   }
   if (capabilityIds.has(fn.name)) {
@@ -390,6 +438,10 @@ export const ORCHESTRATOR_RULES: readonly string[] = [
       '不要自己把这一列的值抄一遍写进参数——这批行从没进过你的上下文，你也看不全、抄多少都可能不准。改成把那个参数的值' +
       '写成 {"$datasetColumn": {"datasetId": "<之前的datasetId>", "field": "<数据集里的字段名>"}}，系统会在服务端' +
       '直接用那一列的真实值替换，不经过你手抄。只有确实需要"把两个数据集按某个字段对齐"时才用这个，普通参数照常直接填值。',
+    '12) analyze_dataset 算出的结果如果本身是一批可比较的记录（按某个维度拆分出来的统计表），工具结果里会额外给一个' +
+      '新的 datasetId，跟原始数据集是两份不同的数据——原始数据集是明细，新的是这次的分析/统计结果。export_dataset/' +
+      '再次 analyze_dataset 时，按用户这次到底想要哪一份（"分析后的/处理后的/统计结果"还是"明细/原始数据/全部订单"）' +
+      '选对应的 datasetId，不要图省事总是用最早拿到的那个。',
 ]
 
 function buildUnsupportedMessage(reason: string, capabilities: CapabilityDefinition[]): string {
@@ -451,6 +503,13 @@ export async function runAgentOrchestrator(
   const capabilityIds = new Set(capabilityById.keys())
   const fieldIndex = buildFieldIndex(capabilities)
   let pendingFieldGap: PendingFieldGap | undefined
+  /** 本次 run 导出过的文件——覆盖式更新，以最近一次导出为准（同 pendingFieldGap 的约定），
+   * 收尾时带出去让聊天消息配一个下载链接 */
+  let exportFile: AiExportFile | undefined
+  /** 最近一次 export_dataset 调用失败的原因——同样覆盖式更新。composeFinalReport 那一步的模型完全
+   * 看不到这里的工具调用过程，没有这个信号的话，用户问了"导出"又没拿到 exportFile，它手里其他数据
+   * 看起来又够回答点什么，很容易自己编一句"已经导出好了"来显得完整——这正是要堵的那个口子。 */
+  let exportError: string | undefined
 
   /** 本轮已经调用过的「能力+参数」/「analyze_dataset 的 datasetId+问题」签名——防止模型反复重复调用同一件事，
    * 耗光 MAX_ITERATIONS 预算（见仓库规则 6）却一直没进展 */
@@ -466,10 +525,7 @@ export async function runAgentOrchestrator(
     return loaded
   }
 
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
-  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
-  const client = createDeepSeekClient(apiKey)
-  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
+  const llm = createAiAnalysisLlm()
 
   const systemPrompt = buildOrchestratorSystemPrompt(capabilities)
   const conversation: ChatCompletionMessageParam[] = [
@@ -508,8 +564,7 @@ export async function runAgentOrchestrator(
     // 一个本该是 status:'done' 的完整答案就被错误标成"待澄清"，results 也丢了，而且完全跳过了
     // composeFinalReport 那条"不允许自己计算数字"的硬规则。强制每轮必须调用一个工具（包括 finish_answer）
     // 从根上堵住这条路，不能只靠 prompt 里写"要调用 finish_answer"去说服模型。
-    const completion = await client.chat.completions.create({
-      model,
+    const completion = await createAiAnalysisCompletion(llm, {
       temperature: 0.2,
       max_tokens: budget.maxTokensPerCall,
       tools: toolSchemas,
@@ -534,10 +589,10 @@ export async function runAgentOrchestrator(
         const results = annotateComputedBy(collected)
         const chartableRows = pickChartableRows(results)
         const [report, visualization] = await Promise.all([
-          composeFinalReport(results, question, false, Boolean(chartableRows)),
+          composeFinalReport(results, question, false, Boolean(chartableRows), exportFile, exportError),
           chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
         ])
-        return { status: 'done', report, results, visualization }
+        return { status: 'done', report, results, visualization, exportFile }
       }
       if (message) conversation.push(message as ChatCompletionMessageParam)
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: veto.message }) })
@@ -583,16 +638,33 @@ export async function runAgentOrchestrator(
             `如果问题要按供应商/站点/日期等维度拆分，对同一个 datasetId=${decision.datasetId} 再调一次 analyze_dataset（不要填 metricTerm），` +
             `直接按维度字段分组统计 ${analyzed.computedField}，不要重新推导这条口径的判定规则。`
           : undefined
+      // 分析结果本身如果是"一批可比较的记录"（比如按路由码/供应商拆分的统计表），单独登记成一个新数据集——
+      // 跟自动配图判断"要不要画图"用的是同一条确定性检测（tryExtractChartableRows）。没有这一步的话，
+      // "分析后的数据"永远没有自己的 datasetId，export_dataset 只能导出原始明细，跟用户要的不是一回事。
+      const analyzedResult = analyzed.ok ? analyzed.result : undefined
+      const resultRows = tryExtractChartableRows(analyzedResult)
+      // rowsLabels 是模型按 codeGenReducer 系统提示规则 9 给这批字段现起的中文短标签（只有写这段代码的
+      // 模型自己知道 total/passRate 这类现场起的字段名是什么意思）——登记数据集时带上，导出成文件时才能
+      // 生成看得懂的表头（见 datasetExport.ts 的 toCsv），不是事后去猜字段名拼语义。
+      const resultDatasetId = resultRows?.length
+        ? registerDataset(toStringRows(resultRows), fillMissingFieldDescriptions(toStringRows(resultRows), extractRowsLabels(analyzedResult)))
+        : undefined
+      const resultDatasetHint = resultDatasetId
+        ? `这次分析结果本身是一批可比较的记录，已登记为新数据集 datasetId=${resultDatasetId}` +
+          `（跟原始数据集 datasetId=${decision.datasetId} 是两份不同的数据）。用户要导出/进一步分析的是这次的分析/统计结果，` +
+          '用这个新 datasetId；要导出/分析原始明细，才用原始的那个。'
+        : undefined
+      const hints = [breakdownHint, resultDatasetHint].filter((h): h is string => Boolean(h))
       if (analyzed.ok) {
-        const analyzedFields = Object.keys(describeDataset(decision.datasetId)?.fieldDescriptions ?? {})
+        const analyzedFields = Object.keys(describeDataset(resultDatasetId ?? decision.datasetId)?.fieldDescriptions ?? {})
         // 口径填了 compute：analyzeDataset 直接用确定性函数算的，不是模型写代码算的，两者在报告/前端
         // 要分开标注（见 CollectedCapabilityResult.computedBy 的注释）
         const computedByFn = Boolean(metricDefinition?.compute)
         collected.push({
           capabilityId: 'analyzeDataset',
           glossary: {},
-          result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: breakdownHint ? [breakdownHint] : [] },
-          datasetId: decision.datasetId,
+          result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: hints },
+          datasetId: resultDatasetId ?? decision.datasetId,
           fields: analyzedFields,
           computedBy: computedByFn ? 'fn' : 'codegen',
           generatedCode: computedByFn ? undefined : analyzed.code,
@@ -606,9 +678,39 @@ export async function runAgentOrchestrator(
         pendingFieldGap = { missingFields: analyzed.missingFields, candidates } // 覆盖式更新，以最近一次失败为准
       }
       const toolResultContent = analyzed.ok
-        ? { ok: true, result: analyzed.result, ...(breakdownHint ? { hint: breakdownHint } : {}) }
+        ? { ok: true, result: analyzed.result, ...(hints.length ? { hint: hints.join(' ') } : {}) }
         : { ok: false, error: analyzed.error }
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(toolResultContent) })
+      continue
+    }
+
+    if (decision.action === 'export_dataset') {
+      // 跟 analyze_dataset/call_capability 同一条 calledSignatures 约定：同一组参数本轮重复调用
+      // 直接挡掉，不然模型反复导出同一批数据会在磁盘上堆出一堆重复文件，还白白耗掉迭代预算
+      const exportSignature = `export_dataset::${decision.datasetId}::${decision.label}::${decision.filterField ?? ''}::${decision.filterValue ?? ''}`
+      if (calledSignatures.has(exportSignature)) {
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: DUPLICATE_CALL_MESSAGE }) })
+        continue
+      }
+      calledSignatures.add(exportSignature)
+      await emit(`正在生成导出文件（${decision.label}）…`)
+      const exported = await exportDatasetToFile({
+        datasetId: decision.datasetId,
+        regionCode,
+        label: decision.label,
+        filterField: decision.filterField,
+        filterValue: decision.filterValue,
+      })
+      if (exported.ok) {
+        exportFile = exported.exportFile
+        exportError = undefined
+      } else {
+        exportError = exported.error
+      }
+      // 结果里只带文件名/行数/链接这几个小字段，不是文件内容本身——跟 analyze_dataset 砍掉 perRow
+      // 是同一条原则：模型只需要知道"导出成了、多少行、链接是什么"，不需要也不该看到任何一行数据
+      const toolResultContent = exported.ok ? { ok: true, filename: exported.exportFile.filename, rowCount: exported.exportFile.rowCount } : { ok: false, error: exported.error }
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(toolResultContent) })
       continue
     }
 
@@ -717,16 +819,23 @@ export async function runAgentOrchestrator(
     }
   }
 
-  // 硬上限：强制收尾，caveat 明确提示可能不完整（规则 6/12：失败要可见，不能静默截断）
+  // 硬上限：强制收尾，caveat 明确提示可能不完整（规则 6/12：失败要可见，不能静默截断）。
+  // export_dataset 不往 collected 塞数据，collected 空不代表这轮什么都没做成——导出可能已经成功了
   if (!collected.length) {
-    return { status: 'done', report: '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。', results: collected }
+    const report = exportFile
+      ? `已经把这批数据导出好了（${exportFile.filename}，共 ${exportFile.rowCount} 行），可以点击下方的下载链接获取；` +
+        '这个问题涉及的信息比较多，剩下的分析没能在限定的调用次数内查全，换个更具体的问法再试一次。'
+      : exportError
+        ? `导出失败了：${exportError}`
+        : '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。'
+    return { status: 'done', report, results: collected, exportFile }
   }
   const question = lastUserQuestion(messages)
   const results = annotateComputedBy(collected)
   const chartableRows = pickChartableRows(results)
   const [report, visualization] = await Promise.all([
-    composeFinalReport(results, question, true, Boolean(chartableRows)),
+    composeFinalReport(results, question, true, Boolean(chartableRows), exportFile, exportError),
     chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
   ])
-  return { status: 'done', report, results, visualization }
+  return { status: 'done', report, results, visualization, exportFile }
 }

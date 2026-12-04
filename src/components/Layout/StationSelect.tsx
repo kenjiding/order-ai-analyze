@@ -50,10 +50,10 @@ export function StationSelect(props: Props) {
       value={multiple ? props.value : props.value || undefined}
       onChange={(v) => {
         if (props.multiple) {
-          props.onChange?.(v ?? [])
+          props.onChange?.(Array.isArray(v) ? v : [])
           return
         }
-        props.onChange?.(v ?? '')
+        props.onChange?.(typeof v === 'string' ? v : '')
       }}
       options={stations.map((s) => ({ label: s.label, value: s.value }))}
       loading={stationsLoading}

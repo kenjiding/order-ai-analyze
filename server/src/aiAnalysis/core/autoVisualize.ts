@@ -40,6 +40,18 @@ function matchChartableShape(value: unknown): Array<Record<string, unknown>> | u
 }
 
 /**
+ * 几个候选数组的"字段集合"（所有行的 key 取并集后排序拼接）完全一样，就判定成"同一批数据被拆成
+ * 了几份"（比如 met/unmet 各 5 条，每行都是 {waybillNo}）；字段集合不一样就是"不同维度各自独立"
+ * （比如 byRegion 的 {a} 和 bySupplier 的 {b}）。这是个精确的二元判断，不是"相似度打分"——
+ * 不需要调阈值，字段集合要么一样要么不一样，没有中间态。
+ */
+function fieldSetSignature(rows: Array<Record<string, unknown>>): string {
+  const keys = new Set<string>()
+  for (const row of rows) for (const key of Object.keys(row)) keys.add(key)
+  return [...keys].sort().join('\u0000')
+}
+
+/**
  * 纯函数，单测用：判断一段任意结果像不像"一批可对比记录"，尽力转成行数组。
  * analyze_dataset 的产出是模型自己写的 analyze() 函数决定的任意 JSON 形状，没有固定 schema——
  * 这是整个检测天然不可能 100% 可靠的根源，所以分两层应对：
@@ -48,7 +60,14 @@ function matchChartableShape(value: unknown): Array<Record<string, unknown>> | u
  * 2) 兜底的结构探测：模型没遵守约定时（没按提示加 rows，或者这段结果来自别的、不受这份 prompt
  *    约束的产出），退回猜测——顶层本身是不是"一批可对比记录"；不是的话，往外层对象的下一层字段
  *    里找（只找一层，不无限递归——再深的嵌套字段大概率是某一行自己的明细，比如 worstDrivers，
- *    不是"这次要对比展示的主数据"，不能跟真正的主数据抢着被选中），多个候选选行数最多的那个。
+ *    不是"这次要对比展示的主数据"，不能跟真正的主数据抢着被选中）。
+ *
+ * 下一层如果有多个候选字段：字段集合相同的先合并成一组（每行打上来自哪个字段的 key 标记，
+ * 跟"键->对象"映射那条分支展开 key 是同一个约定）——这是为了"问达标和不达标各5个订单号"这类
+ * 问法踩过的真实坑：模型答案写成 { met:[5条], unmet:[5条] } 两个并列数组，字段集合完全一样
+ * （都是 {waybillNo}），如果只认行数最多的那个会把另一半真实数据直接丢掉，图表上"不达标"
+ * 变成 0 不是算错，是上游数据没传全。字段集合不一样的维持老规则：互不合并，挑行数最多的那组
+ * （防的是 bySupplier 的行数被某一行自带的 worstDrivers 抢走）。
  * 两层都没命中才返回 undefined——不会强行可视化。
  */
 export function tryExtractChartableRows(result: unknown): Array<Record<string, unknown>> | undefined {
@@ -59,17 +78,43 @@ export function tryExtractChartableRows(result: unknown): Array<Record<string, u
   const direct = matchChartableShape(result)
   if (direct) return direct
   if (!isPlainObject(result)) return undefined
-  const nested = Object.values(result)
-    .map(matchChartableShape)
-    .filter((rows): rows is Array<Record<string, unknown>> => Boolean(rows))
-  if (!nested.length) return undefined
-  return nested.reduce((best, cur) => (cur.length > best.length ? cur : best))
+
+  const candidates = Object.entries(result)
+    .map(([key, value]) => ({ key, rows: matchChartableShape(value) }))
+    .filter((c): c is { key: string; rows: Array<Record<string, unknown>> } => Boolean(c.rows))
+  if (!candidates.length) return undefined
+
+  const groupsBySignature = new Map<string, typeof candidates>()
+  for (const candidate of candidates) {
+    const signature = fieldSetSignature(candidate.rows)
+    const group = groupsBySignature.get(signature)
+    if (group) group.push(candidate)
+    else groupsBySignature.set(signature, [candidate])
+  }
+
+  const mergedGroups = [...groupsBySignature.values()].map((group) =>
+    group.length === 1 ? group[0].rows : group.flatMap(({ key, rows }) => rows.map((row) => ({ ...row, key }))),
+  )
+  return mergedGroups.reduce((best, cur) => (cur.length > best.length ? cur : best))
+}
+
+/**
+ * 纯函数：取出 analyze_dataset 结果里模型按约定附带的 rowsLabels（见 codeGenReducer.ts 系统提示规则 9）——
+ * rows 里的字段名是模型现场写代码时自己起的（比如分组统计的 total/passRate），只有它自己知道这些字段
+ * 分别是什么意思，必须在算出结果的当时就把"字段名 → 中文短标签"的映射带出来，后面才能用这份映射生成
+ * 看得懂的表头（见 datasetExport.ts），不是靠事后猜字段名拼出语义。模型没按约定带、或者带的形状不对，
+ * 就返回空对象——调用方会退回用原始字段名，不强求。
+ */
+export function extractRowsLabels(result: unknown): Record<string, string> {
+  if (!isPlainObject(result) || !isPlainObject(result.rowsLabels)) return {}
+  const entries = Object.entries(result.rowsLabels).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+  return Object.fromEntries(entries)
 }
 
 /** capability 的 items / analyze_dataset 产出的字段值不保证都是扁平的字符串/数字——比如
  * dispatch24hSummary.ts 的 worstDrivers 就是一个嵌套对象数组，裸用 String() 会变成毫无意义的
  * "[object Object]"，静默丢失信息（违反规则 12）；嵌套结构改用 JSON.stringify，至少保留可读内容。 */
-function toStringRows(items: Array<Record<string, unknown>>): Record<string, string>[] {
+export function toStringRows(items: Array<Record<string, unknown>>): Record<string, string>[] {
   return items.map((item) => {
     const row: Record<string, string> = {}
     for (const [key, value] of Object.entries(item)) {

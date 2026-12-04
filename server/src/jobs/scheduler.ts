@@ -32,6 +32,7 @@ import { purgeOldPushEngagementData } from '../feishu/pushEngagementRetention'
 import { purgeOldChaseDispatchShareSnapshots } from '../feishu/chaseDispatchShareSnapshot'
 import { purgeOldDispatchAlarmShareSnapshots } from '../feishu/dispatchAlarmShareSnapshot'
 import { purgeOldDriverMapWaybillPoints } from '../driverMap/driverMapPointsQuery'
+import { purgeOldAiExportFiles } from '../aiAnalysis/core/datasetExport'
 import { runImileTokenHealthCheck } from '../imile/tokenHealthCheck'
 import {
   DEFAULT_IMILE_TOKEN_CHECK_CRON,
@@ -249,12 +250,18 @@ export function startJobScheduler(): { stop: () => void } {
       } catch (err) {
         console.error('[scheduler/push-engagement-retention] 清理异常:', err)
       }
+      try {
+        const purged = await purgeOldAiExportFiles()
+        if (purged > 0) console.log(`[scheduler/ai-export-retention] 已清理 ${purged} 个过期的 AI 分析导出文件`)
+      } catch (err) {
+        console.error('[scheduler/ai-export-retention] 清理异常:', err)
+      }
     },
     { timezone: INBOUND_INDEX_ADELAIDE_TZ },
   )
   tasks.push(vendorReportRetentionTask)
   console.log(
-    `[scheduler] 已启动供应商日报/催派分享/司机地图/推送数据监控保留期清理任务 cron="${vendorReportRetentionCronValid}" timezone="${INBOUND_INDEX_ADELAIDE_TZ}"`,
+    `[scheduler] 已启动供应商日报/催派分享/司机地图/推送数据监控/AI导出文件保留期清理任务 cron="${vendorReportRetentionCronValid}" timezone="${INBOUND_INDEX_ADELAIDE_TZ}"`,
   )
 
   // iMile token 失效检测：默认墨尔本时间每天 08:00 与 15:00 各一次，可用 env 覆盖

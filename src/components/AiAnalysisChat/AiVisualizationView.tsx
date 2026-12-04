@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Maximize2, X } from 'lucide-react'
 import type { AiVisualization } from '../../../shared/aiAnalysis/visualization'
+import { SANDBOX_STYLE_CSS, SANDBOX_LAYOUT_HELPER_JS } from '../../../shared/aiAnalysis/sandboxTheme'
 
 /** 沙箱里的渲染函数既没收到 ai-viz-ready 也没报错（卡死/死循环），判定为失败，不会一直转圈 */
 const READY_TIMEOUT_MS = 5000
@@ -43,11 +44,12 @@ function buildSandboxHtml(g2Source: string, visualization: AiVisualization): str
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
-<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}#root{width:100%;height:100%}</style>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}#root{width:100%;height:100%}${SANDBOX_STYLE_CSS}</style>
 </head>
 <body>
 <div id="root"></div>
 <script>${g2Source}</script>
+<script>${SANDBOX_LAYOUT_HELPER_JS}</script>
 <script>
 window.addEventListener('error', function (e) {
   parent.postMessage({ type: 'ai-viz-error', message: String((e && e.error && e.error.message) || (e && e.message) || e) }, '*')

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Square, Trash2 } from 'lucide-react'
+import { Download, Square, Trash2 } from 'lucide-react'
 import { usePermission, PERMISSION_KEYS } from '../../hooks/usePermission'
+import { getApiBaseUrl } from '../../utils/apiBaseUrl'
 import { upsertAgentRunEvent } from './agentRunLog'
 import { AgentRunTimeline } from './AgentRunTimeline'
 import { AiAnalysisFloatWindow } from './AiAnalysisFloatWindow'
@@ -192,7 +193,8 @@ export function AiAnalysisChatWidget({ open, onOpenChange }: AiAnalysisChatWidge
                   ? artifact.summary
                   : artifact.message
           const visualization = artifact.status === 'done' ? artifact.visualization : undefined
-          setMessages((prev) => [...prev, { role: 'assistant', content: text, visualization }])
+          const exportFile = artifact.status === 'done' ? artifact.exportFile : undefined
+          setMessages((prev) => [...prev, { role: 'assistant', content: text, visualization, exportFile }])
           setActiveRunEvents(null)
           setLoading(false)
           scrollToBottom()
@@ -268,6 +270,15 @@ export function AiAnalysisChatWidget({ open, onOpenChange }: AiAnalysisChatWidge
                 <div className="w-full min-w-0 overflow-x-auto rounded-[10px] rounded-tl-[4px] border border-[var(--admin-line)] bg-white px-3 py-2 text-[13px] leading-5 break-words text-[var(--admin-text)] [&_pre]:max-w-full [&_pre]:overflow-x-auto">
                   <MarkdownRenderer content={m.content} />
                   {m.visualization && <AiVisualizationView visualization={m.visualization} />}
+                  {m.exportFile && (
+                    <a
+                      href={`${getApiBaseUrl()}${m.exportFile.url}`}
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--admin-line)] bg-[var(--admin-bg)] px-2.5 py-1.5 text-[13px] leading-5 text-[var(--admin-text)] no-underline transition-colors hover:border-[#2f8f87] hover:bg-[#e1f5f1]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      下载 {m.exportFile.filename}（{m.exportFile.rowCount} 行）
+                    </a>
+                  )}
                 </div>
               </div>
             ),

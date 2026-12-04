@@ -1,8 +1,21 @@
-import { createDeepSeekClient } from '../openaiClient'
+import { createAiAnalysisCompletion, createAiAnalysisLlm } from './llmClient'
 import type { CollectedCapabilityResult } from './core/capability'
 import { UNTRUSTED_DATA_RULE, wrapUntrustedData } from './core/trustBoundary'
 
-function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomplete: boolean, hasVisualization: boolean): string {
+/** composeFinalReport 的"导出摘要"参数只传这两个字段，不传 url——下载链接由前端单独配一个下载卡片渲染
+ * （同 AiVisualization 的 hasVisualization 处理方式），报告正文不需要、也不该自己拼链接文本 */
+export type ExportSummary = { filename: string; rowCount: number }
+
+function buildComposeSystemPrompt(
+  entries: CollectedCapabilityResult[],
+  incomplete: boolean,
+  hasVisualization: boolean,
+  exportSummary?: ExportSummary,
+  /** 本次 run 最近一次 export_dataset 调用如果失败了，把失败原因带过来——这一步的模型完全看不到
+   * orchestrator 那边的工具调用过程，没有这个信号的话，用户问了"导出"又没有 exportSummary，
+   * 模型手里的数据看起来又足够回答别的问题，很容易自己编一句"已经导出好了"来显得完整。 */
+  exportError?: string,
+): string {
   const glossary = Object.assign({}, ...entries.map((e) => e.glossary))
   const lines = [
     '你是一个数据分析报告撰写助手。下面给你的 JSON 数据都已经算好/取到（可能来自多个数据来源，按调用顺序排列），你只负责用通顺的中文组织成一段分析报告。',
@@ -27,6 +40,24 @@ function buildComposeSystemPrompt(entries: CollectedCapabilityResult[], incomple
         '"建议画成柱状图/可以用图表展示"这类话去描述图表本身——图表已经在旁边了，直接讲数据结论就好。',
     )
   }
+  if (exportSummary) {
+    lines.push(
+      `这次还调用了导出，已经生成文件"${exportSummary.filename}"（共 ${exportSummary.rowCount} 行）给用户下载，下载链接会在` +
+        '回答下方单独配一个下载按钮展示（系统自动配，不需要你操心链接本身、不要自己编一个链接文本）——必须在回答里明确提一句' +
+        '"已经导出好了，可以点击下方链接下载"之类的话，不能对此只字不提，更不能说"没有查到数据"；如果这次问题主要是想要' +
+        '分析结论、导出只是顺带做的，先正常回答分析结论，末尾简短提一句已经顺带导出即可。',
+    )
+  } else if (exportError) {
+    lines.push(
+      `这次尝试导出文件失败了，原因：${exportError}。必须在回答里如实说明导出没有成功、把这个原因讲清楚，` +
+        '不能假装导出成功、不能编一个文件名或"可以下载"之类的话——用户根本拿不到任何文件，说了等于误导。',
+    )
+  }
+  lines.push(
+    '严格禁止编造"已经导出/生成文件/可以下载"这类话——只有上面明确给了文件名和行数时才能这么说，没给就说明这次' +
+      '没有真的生成可下载文件（不管是没调用导出、还是调用了但失败了），如实告知用户没有可下载的文件，不能为了显得' +
+      '"问题已经完整解决"而凑一个看起来像导出成功的描述、更不能编一个文件名。',
+  )
   lines.push(UNTRUSTED_DATA_RULE)
   return lines.join('\n\n')
 }
@@ -50,20 +81,26 @@ export async function composeFinalReport(
   question: string,
   incomplete = false,
   hasVisualization = false,
+  exportSummary?: ExportSummary,
+  /** 最近一次 export_dataset 调用的失败原因（没调用过导出则是 undefined）——同 exportSummary 一样是
+   * 从 orchestrator 的真实工具调用结果里来的确定性信号，不是这一步自己能知道的事 */
+  exportError?: string,
 ): Promise<string> {
-  if (!entries.length) return '没有查到任何可用于回答这个问题的数据。'
+  if (!entries.length) {
+    // export_dataset 是个旁路动作（写文件、不往 collected 塞数据），一次提问如果只做了"导出"
+    // 这一件事（比如"帮我导出这些数据"，数据集来自更早之前的对话），collected 确实是空的——
+    // 但不代表"没查到数据"，是真的导出成功了，不能让这条硬编码的兜底文案把这件事盖过去
+    if (exportSummary) return `已经把这批数据导出好了（${exportSummary.filename}，共 ${exportSummary.rowCount} 行），可以点击下方的下载链接获取。`
+    if (exportError) return `导出失败了：${exportError}`
+    return '没有查到任何可用于回答这个问题的数据。'
+  }
 
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
-  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
-
-  const client = createDeepSeekClient(apiKey)
-  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
-  const completion = await client.chat.completions.create({
-    model,
+  const llm = createAiAnalysisLlm()
+  const completion = await createAiAnalysisCompletion(llm, {
     temperature: 0.4,
     max_tokens: 3000,
     messages: [
-      { role: 'system', content: buildComposeSystemPrompt(entries, incomplete, hasVisualization) },
+      { role: 'system', content: buildComposeSystemPrompt(entries, incomplete, hasVisualization, exportSummary, exportError) },
       { role: 'user', content: buildComposeUserContent(entries, question) },
     ],
   })

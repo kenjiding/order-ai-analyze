@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runCodeGenReducer } from '../codeGenReducer'
+import { createAiAnalysisLlm } from '../llmClient'
 import { listMetricEvalTargets } from './definitions'
 import { compareMetricResult } from './compare'
 import type { MetricEvalFixture, MetricEvalRunResult } from './types'
@@ -11,7 +12,7 @@ import type { MetricEvalFixture, MetricEvalRunResult } from './types'
  *
  * 量的是一件事：**给 AI 一段业务口径，它自己写代码算出来的数字对不对、重复问是否稳定**。
  * 直接调 runCodeGenReducer（不走 orchestrator、不走取数能力），所以不碰数据库、不打 iMile，
- * 只需要 DEEPSEEK_API_KEY —— 这样测出来的差异一定来自"口径→代码"这一环，不掺路由和取数的噪音。
+ * 只需要 AI 分析的 LLM key —— 这样测出来的差异一定来自"口径→代码"这一环，不掺路由和取数的噪音。
  *
  * 刻意不叫 *.test.ts：它要真的打模型、花钱。离线单测是 metricEval/compare.test.ts（比对器本身）。
  *
@@ -29,7 +30,7 @@ function loadFixtures(): MetricEvalFixture[] {
 }
 
 export async function runMetricEval(): Promise<MetricEvalRunResult[]> {
-  if (!process.env.DEEPSEEK_API_KEY?.trim()) throw new Error('未配置 DEEPSEEK_API_KEY')
+  createAiAnalysisLlm()
   const results: MetricEvalRunResult[] = []
 
   const targets = listMetricEvalTargets()

@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { Router, type Request, type Response } from 'express'
 import { requirePermission, type AuthenticatedRequest } from '../auth/middleware'
@@ -16,6 +17,7 @@ import {
 } from '../aiAnalysis/conversationRepository'
 import type { CollectedCapabilityResult } from '../aiAnalysis/core/capability'
 import { takeUnsentEvents, type AgentRunEvent } from '../aiAnalysis/agentRunEvents'
+import { resolveExportTicket } from '../aiAnalysis/core/datasetExport'
 import type { ChatMessage } from '../aiAnalysis/types'
 
 /** 这个会话下所有还没跑完的 ai-agent.run job（可能不止一个，比如误触发了两次提问） */
@@ -148,6 +150,24 @@ aiAnalysisRouter.post(
     return res.json({ ok: true })
   },
 )
+
+/**
+ * 下载 export_dataset 生成的文件。exportId 本身不保密——真正的权限校验是比对小票里记的 regionCode
+ * 跟当前请求者是不是同一个范围（超管放行），不能只靠 URL 猜不到就算安全，否则链接一旦出现在
+ * 聊天记录里，谁拿到链接都能绕开按州隔离数据这套权限体系下载。
+ */
+aiAnalysisRouter.get('/exports/:exportId', requirePermission('menu:ai-analysis'), async (req: Request, res: Response) => {
+  const ticket = await resolveExportTicket(String(req.params.exportId ?? '').trim())
+  if (!ticket) return res.status(404).json({ error: '导出文件不存在或已过期，请重新问一次生成新的导出' })
+  if (!requestIsSuperAdmin(req) && ticket.regionCode !== requestRegionCode(req)) {
+    return res.status(403).json({ error: '没有权限下载这份导出' })
+  }
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(ticket.filename)}"`)
+  const stream = createReadStream(ticket.filePath)
+  stream.on('error', () => res.status(404).json({ error: '导出文件已被清理，请重新问一次生成新的导出' }))
+  stream.pipe(res)
+})
 
 aiAnalysisRouter.get('/conversations', requirePermission('menu:ai-analysis'), async (req: Request, res: Response) => {
   const userId = (req as AuthenticatedRequest).authUser?.id

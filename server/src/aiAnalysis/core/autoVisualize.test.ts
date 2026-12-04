@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { pickChartableRows, tryExtractChartableRows } from './autoVisualize'
+import { extractRowsLabels, pickChartableRows, tryExtractChartableRows } from './autoVisualize'
 import type { CollectedCapabilityResult } from './capability'
 
 test('tryExtractChartableRows：数组形式（一批同形状对象）直接当行数组', () => {
@@ -87,6 +87,22 @@ test('tryExtractChartableRows：明细行自己内部的嵌套数组（比如 wo
   assert.deepEqual(tryExtractChartableRows(result), result.bySupplier)
 })
 
+test('tryExtractChartableRows：两个候选字段集合完全一样（met/unmet 各5条，都是 {waybillNo}）要合并，不能只认行数最多的那个丢掉另一半', () => {
+  const result = {
+    met: [{ waybillNo: 'A1' }, { waybillNo: 'A2' }, { waybillNo: 'A3' }, { waybillNo: 'A4' }, { waybillNo: 'A5' }],
+    unmet: [{ waybillNo: 'B1' }, { waybillNo: 'B2' }, { waybillNo: 'B3' }, { waybillNo: 'B4' }, { waybillNo: 'B5' }],
+    totalMet: 33,
+    totalUnmet: 99,
+  }
+  const rows = tryExtractChartableRows(result)
+  assert.equal(rows?.length, 10, '两组行数一样时不能只留一组——真实反馈：图表上"不达标"显示 0，是另一半数据被整个丢掉了')
+  assert.deepEqual(
+    rows?.map((r) => r.key),
+    ['met', 'met', 'met', 'met', 'met', 'unmet', 'unmet', 'unmet', 'unmet', 'unmet'],
+    '合并后每一行要打上来自 met 还是 unmet，不然图表分不清哪些是达标哪些是未达标',
+  )
+})
+
 function analyticsEntry(items: Array<Record<string, unknown>>): CollectedCapabilityResult {
   return { capabilityId: 'dispatch24h', glossary: {}, result: { kind: 'analytics', overall: {}, items, caveats: [] } }
 }
@@ -139,4 +155,20 @@ test('pickChartableRows：items 里嵌套对象/数组字段（比如 worstDrive
 
 test('pickChartableRows：空 collected 返回 undefined', () => {
   assert.equal(pickChartableRows([]), undefined)
+})
+
+test('extractRowsLabels：取出模型按约定带的字段 → 中文标签映射', () => {
+  const result = { rows: [{ courierVendor: 'A', total: 10 }], rowsLabels: { courierVendor: '承运商', total: '总单量' } }
+  assert.deepEqual(extractRowsLabels(result), { courierVendor: '承运商', total: '总单量' })
+})
+
+test('extractRowsLabels：rowsLabels 里混了非字符串 value → 过滤掉，不把非法值当标签用', () => {
+  const result = { rowsLabels: { courierVendor: '承运商', total: 10 } }
+  assert.deepEqual(extractRowsLabels(result), { courierVendor: '承运商' })
+})
+
+test('extractRowsLabels：模型没按约定带 rowsLabels，或者结果压根不是对象 → 返回空对象，不抛异常', () => {
+  assert.deepEqual(extractRowsLabels({ rows: [] }), {})
+  assert.deepEqual(extractRowsLabels(42), {})
+  assert.deepEqual(extractRowsLabels(null), {})
 })

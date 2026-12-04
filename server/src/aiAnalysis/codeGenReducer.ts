@@ -1,4 +1,4 @@
-import { createDeepSeekClient } from '../openaiClient'
+import { createAiAnalysisCompletion, createAiAnalysisLlm } from './llmClient'
 import { runGeneratedReducer, type SandboxRunResult } from './codeSandbox'
 import { UNTRUSTED_DATA_RULE, sanitizeBusinessRow } from './core/trustBoundary'
 
@@ -44,6 +44,12 @@ function buildSystemPrompt(
       '（字段值只用字符串/数字/布尔，不要嵌套对象/数组），不管这批记录是不是整个返回值的主体，都放进' +
       '这个固定的 rows 字段，不要换别的字段名、也不要只放在某个嵌套更深的位置。如果答案本来就是单一' +
       '数字、一段文字、或者压根没有多行可比较的东西，不需要加这个字段。',
+    '9. 如果加了上面的 rows 字段，必须同时加一个 rowsLabels 字段——一个对象，key 是 rows 里每一行用到的' +
+      '字段名，value 是这个字段对应的简短中文标签，比如 rows 里每行是 { courierVendor, total, y, n, unknown, ' +
+      'passRate }，就要配一个 { courierVendor: "承运商", total: "总单量", y: "达标单量", n: "未达标单量", ' +
+      'unknown: "无法判定", passRate: "达标率" }。这批字段名是你自己现场起的，只有你知道它们的含义——后续' +
+      '这批记录可能原样导出成文件给用户下载，表头不能是这些字段名本身，必须靠这份映射翻译成看得懂的中文。' +
+      'rows 里出现的每个字段都要覆盖，不要漏。',
   ].join('\n\n')
 }
 
@@ -90,10 +96,7 @@ export async function runCodeGenReducer(
   /** 已登记的业务口径原文（来自口径登记表）。写代码的是这个模型，口径必须送到它手上才有用 */
   metricDefinition?: string,
 ): Promise<CodeGenReducerResult> {
-  const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
-  if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
-  const client = createDeepSeekClient(apiKey)
-  const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
+  const llm = createAiAnalysisLlm()
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     { role: 'system', content: buildSystemPrompt(fieldDescriptions, rows, metricDefinition) },
@@ -108,7 +111,7 @@ export async function runCodeGenReducer(
     } else {
       await emit?.('正在编写分析代码…')
     }
-    const completion = await client.chat.completions.create({ model, temperature: 0.2, messages })
+    const completion = await createAiAnalysisCompletion(llm, { temperature: 0.2, messages })
     const code = extractCode(completion.choices[0]?.message.content ?? '')
     messages.push({ role: 'assistant', content: code })
 
