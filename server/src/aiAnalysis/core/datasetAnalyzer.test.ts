@@ -43,6 +43,31 @@ test('registerDataset：行数超过 MAX_DATASET_ROWS 时拒绝登记，抛 Data
   assert.throws(() => registerDataset(rows, {}), DatasetTooLargeError)
 })
 
+test('analyzeDataset：compute 型口径算完后把逐单判定回写进数据集的 metricVerdict 字段，供后续按维度拆分', async () => {
+  const rows = [
+    { waybillNo: 'A', courierVendor: '供应商1' },
+    { waybillNo: 'B', courierVendor: '供应商2' },
+  ]
+  const datasetId = registerDataset(rows, { waybillNo: '运单号', courierVendor: '供应商' }) // 不传 now：要跟 analyzeDataset 内部的 Date.now() 对上，否则一秒内就被判定超 TTL
+  const metricDefinition = {
+    rule: 'r',
+    fields: ['f'],
+    denominator: 'd',
+    unknown: 'u',
+    compute: () => ({ met: 1, unmet: 1, unknown: 0, total: 2, rate: 0.5, perRow: { A: 'Y', B: 'N' } }),
+  }
+  const result = await analyzeDataset(datasetId, '按供应商拆分达标率', undefined, metricDefinition)
+  assert.equal(result.ok, true)
+  assert.equal(result.ok && result.computedField, 'metricVerdict')
+  const description = describeDataset(datasetId)
+  assert.deepEqual(
+    description?.sampleRows.map((r) => r.metricVerdict),
+    ['Y', 'N'],
+    '这个字段必须真的挂在行上，后续开放式 analyze_dataset 才能用它按供应商分组统计，而不是只能回答整体汇总',
+  )
+  assert.ok(description?.fieldDescriptions.metricVerdict?.includes('判定'))
+})
+
 test('getDatasetColumn：数据集不存在/过期返回 undefined', () => {
   assert.equal(getDatasetColumn('not-a-real-id', 'waybillNo'), undefined)
   const datasetId = registerDataset([{ waybillNo: 'W1' }], {}, 1_000)

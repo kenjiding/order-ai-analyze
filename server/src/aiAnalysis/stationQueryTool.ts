@@ -38,6 +38,15 @@ export const stationQueryCapability: CapabilityDefinition = {
   availableFields: FIELD_DESCRIPTIONS,
   // 上游接口返回类型是 unknown[]，没有代码验证过除 label/value 外还有没有别的字段——按不保证穷举处理
   availableFieldsMayBeIncomplete: true,
+  claims: [
+    {
+      // 查的是当前账号 token 下的全量责任站点，是站点编码这个标识的唯一权威来源：
+      // 其他能力里出现的站点编码要么是受限子集（dispatch24h），要么只是运单记录上的属性
+      field: 'value',
+      type: 'station.code',
+      role: 'authoritative',
+    },
+  ],
 
   async loadCandidates(): Promise<Record<string, unknown>> {
     return {}

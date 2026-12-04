@@ -10,7 +10,6 @@ export const LARGE_DATASET_CAPABILITY_IDS = new Set([
   'longTailOrders',
   'stagnantWaybill',
   'stationQuery',
-  'dispatch24h',
 ])
 
 export function isLargeDatasetCapability(capabilityId: string): boolean {

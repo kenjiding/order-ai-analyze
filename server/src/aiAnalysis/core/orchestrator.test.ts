@@ -81,7 +81,31 @@ test('调用 analyze_dataset → analyze_dataset，带上 datasetId/question', (
     tool_calls: [{ id: 'c1', type: 'function', function: { name: 'analyze_dataset', arguments: JSON.stringify({ datasetId: 'd1', question: '按供应商分组统计' } ) } }],
   }
   const result = resolveOrchestratorDecision(message, capabilityIds)
-  assert.deepEqual(result, { action: 'analyze_dataset', toolCallId: 'c1', datasetId: 'd1', question: '按供应商分组统计' })
+  assert.deepEqual(result, { action: 'analyze_dataset', toolCallId: 'c1', datasetId: 'd1', question: '按供应商分组统计', metricTerm: undefined })
+})
+
+test('调用 analyze_dataset 带 metricTerm → 结构化带出是哪条口径，而不是埋在自然语言问题里', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [
+      {
+        id: 'c1',
+        type: 'function',
+        function: { name: 'analyze_dataset', arguments: JSON.stringify({ datasetId: 'd1', question: '达标率多少', metricTerm: ' 24H派签率 ' }) },
+      },
+    ],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, { action: 'analyze_dataset', toolCallId: 'c1', datasetId: 'd1', question: '达标率多少', metricTerm: '24H派签率' })
+})
+
+test('调用 analyze_dataset 的 metricTerm 是空白串 → 当没填，不要传一个空口径下去', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [
+      { id: 'c1', type: 'function', function: { name: 'analyze_dataset', arguments: JSON.stringify({ datasetId: 'd1', question: 'q', metricTerm: '   ' }) } },
+    ],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.equal(result.action === 'analyze_dataset' && result.metricTerm, undefined)
 })
 
 test('调用 finish_answer → finish_answer', () => {
@@ -161,10 +185,11 @@ test('evaluateFieldGapVeto：有缺口但决策不是 finish_answer 时不否决
   assert.deepEqual(result, { veto: false })
 })
 
-test('createRunBudget: 墙钟预算约 8 分钟，轮次预算跟 MAX_ITERATIONS 一致', () => {
+test('createRunBudget: 墙钟约 8 分钟，步数放宽到 12，真正的硬约束是累计 token', () => {
   const before = Date.now()
   const budget = createRunBudget()
-  assert.equal(budget.maxIterations, 6)
+  assert.equal(budget.maxIterations, 12)
   assert.equal(budget.maxTokensPerCall, 8192)
+  assert.ok(budget.maxTotalTokens > budget.maxTokensPerCall, '累计 token 预算必须大于单次调用上限')
   assert.ok(budget.deadlineAt > before + 7 * 60_000 && budget.deadlineAt <= before + 8 * 60_000 + 1000)
 })

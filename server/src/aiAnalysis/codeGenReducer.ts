@@ -7,9 +7,21 @@ const SANDBOX_TIMEOUT_MS = 60_000
 /** 1 次首发 + 最多 2 次带报错重写，不是无限重试 */
 const MAX_ATTEMPTS = 3
 
-function buildSystemPrompt(fieldDescriptions: Record<string, string>, sampleRows: Record<string, string>[]): string {
+function buildSystemPrompt(
+  fieldDescriptions: Record<string, string>,
+  sampleRows: Record<string, string>[],
+  metricDefinition?: string,
+): string {
   return [
     '你是一个数据处理代码生成器。用户会问一个关于一批运单记录的问题，你需要写一段 JavaScript 代码算出回答这个问题所需的结果。',
+    // 口径是业务定义的一部分，不是提示词的一部分：由口径登记表传进来，这里只负责转交。
+    // 不传就是开放式问法，模型按问题本身的字面意思算。
+    ...(metricDefinition
+      ? [
+          '这个问题涉及一条已登记的业务口径，**必须严格按下面的口径算，不要自己另发明一套判定规则**：',
+          metricDefinition,
+        ]
+      : []),
     '可用字段及含义：',
     JSON.stringify(fieldDescriptions, null, 2),
     '数据样例（只是示例，不代表全部数据，实际数据条数可能更多）：',
@@ -41,13 +53,19 @@ export function extractCode(raw: string): string {
   return (fenced ? fenced[1] : raw).trim()
 }
 
-export type CodeGenReducerResult = { ok: true; result: unknown } | { ok: false; error: string; missingFields?: string[] }
+/**
+ * 成功时带上实际跑出结果的那段代码（`code`）。留着它才能做三件事：以后对同一条口径复用同一份代码拿
+ * 确定性、人工审阅"这个数字到底是怎么算出来的"、以及出分歧时在代码层面比对而不是只能比结果数字。
+ */
+export type CodeGenReducerResult =
+  | { ok: true; result: unknown; code: string }
+  | { ok: false; error: string; missingFields?: string[] }
 
 /**
  * 纯函数，单测用：把沙箱执行结果翻译成最终结果——引用了数据集里不存在的字段，直接判定为"缺字段"，
  * 不占用重试次数（字段真不存在，重写代码也没用，这不是代码写错了，是数据集本身回答不了这个问题）。
  */
-export function interpretReducerRun(run: SandboxRunResult): CodeGenReducerResult {
+export function interpretReducerRun(run: SandboxRunResult, code = ''): CodeGenReducerResult {
   if (!run.ok) return { ok: false, error: run.error }
   if (run.unknownFieldAccesses.length) {
     return {
@@ -56,7 +74,7 @@ export function interpretReducerRun(run: SandboxRunResult): CodeGenReducerResult
       missingFields: run.unknownFieldAccesses,
     }
   }
-  return { ok: true, result: run.result }
+  return { ok: true, result: run.result, code }
 }
 
 /**
@@ -69,6 +87,8 @@ export async function runCodeGenReducer(
   rows: Record<string, string>[],
   fieldDescriptions: Record<string, string>,
   emit?: (label: string) => Promise<void>,
+  /** 已登记的业务口径原文（来自口径登记表）。写代码的是这个模型，口径必须送到它手上才有用 */
+  metricDefinition?: string,
 ): Promise<CodeGenReducerResult> {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
   if (!apiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
@@ -76,7 +96,7 @@ export async function runCodeGenReducer(
   const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-    { role: 'system', content: buildSystemPrompt(fieldDescriptions, rows) },
+    { role: 'system', content: buildSystemPrompt(fieldDescriptions, rows, metricDefinition) },
     { role: 'user', content: question },
   ]
 
@@ -94,7 +114,7 @@ export async function runCodeGenReducer(
 
     await emit?.(`代码已生成，正在沙箱中对全量 ${rows.length} 条数据执行…`)
     const run = runGeneratedReducer(code, rows, SANDBOX_TIMEOUT_MS)
-    const interpreted = interpretReducerRun(run)
+    const interpreted = interpretReducerRun(run, code)
     if (interpreted.ok) return interpreted
     if (interpreted.missingFields?.length) return interpreted
     lastError = interpreted.error

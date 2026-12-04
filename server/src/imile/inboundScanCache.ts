@@ -4,7 +4,7 @@
  * 一天是否结束按澳大利亚珀斯的日历日判断：东边过了零点时，西边当天的扫描还在进来。
  */
 
-import { and, eq, inArray, lt } from 'drizzle-orm'
+import { and, desc, eq, inArray, lt } from 'drizzle-orm'
 import { getDb, schema } from '../db'
 import {
   createInboundScanExportJob,
@@ -243,6 +243,18 @@ export async function loadInboundScanCacheDay(
 ): Promise<InboundScanCacheRow[] | null> {
   const loaded = await loadInboundScanCacheDays(stationCode, [dataDate])
   return loaded.get(dataDate) ?? null
+}
+
+/** 该站点缓存里最新的业务日；没有行返回 null。 */
+export async function loadLatestInboundScanCacheDate(stationCode: string): Promise<string | null> {
+  const db = getDb()
+  const rows = await db
+    .select({ dataDate: schema.stationInboundScanCache.dataDate })
+    .from(schema.stationInboundScanCache)
+    .where(eq(schema.stationInboundScanCache.stationCode, stationCode))
+    .orderBy(desc(schema.stationInboundScanCache.dataDate))
+    .limit(1)
+  return rows[0]?.dataDate ?? null
 }
 
 export async function loadInboundScanCacheDays(

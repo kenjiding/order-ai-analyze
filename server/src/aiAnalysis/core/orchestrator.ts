@@ -4,8 +4,14 @@ import { buildLlmContext } from '../contextManager'
 import { composeFinalReport } from '../reportGenerator'
 import { listCapabilities } from '../toolRegistry'
 import type { ChatMessage } from '../types'
-import { BUSINESS_GLOSSARY } from './businessGlossary'
-import { analyzeDataset, describeDataset, registerDataset } from './datasetAnalyzer'
+import { BUSINESS_GLOSSARY, findGlossaryTerm } from './businessGlossary'
+import {
+  collectAuthoritativeColumns,
+  renderAuthorityTable,
+  verifyAuthoritativeInputs,
+  type RunDataset,
+} from './capabilityClaims'
+import { analyzeDataset, describeDataset, getDatasetColumn, hydrateDatasets, registerDataset } from './datasetAnalyzer'
 import { DatasetTooLargeError } from './datasetLimits'
 import { generateVisualization, pickChartableRows } from './autoVisualize'
 import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
@@ -46,17 +52,46 @@ export function isCacheableCapabilityResult(result: CapabilityResult): boolean {
   return result.rows.length <= MAX_CACHEABLE_DATASET_ROWS
 }
 
-/** 一次问答最多调用这么多次能力/analyzeDataset——硬上限，防止死循环/token 爆（仓库规则 6） */
-const MAX_ITERATIONS = 6
+/**
+ * 步数上限：真正稀缺的资源是 token（见 maxTotalTokens），步数只是防死循环的粗兜底，所以给得宽松。
+ * 以前这里是 6，且是唯一的硬上限——能力越多、合法的组合链越深（先核对站点、再取数、再分析），
+ * 6 步会在拿到答案前就把预算用光，表现出来就是"这个问题答不了"，是直接的能力损失而不是省钱。
+ */
+const MAX_ITERATIONS = 12
 
-/** 这次 run 的资源预算：轮次和墙钟是耗尽同一份预算的两种方式，耗尽后走同一套降级收尾逻辑（见循环尾部），
- * 不是两套互相独立的机制——外层 aiAgentRunHandler.ts 的超时只是这里检查点来不及触发时的最后保底 */
-export type RunBudget = { deadlineAt: number; maxIterations: number; maxTokensPerCall: number }
+/** 这次 run 的资源预算：token、步数、墙钟是耗尽同一份预算的三种方式，耗尽后走同一套降级收尾逻辑
+ * （见循环尾部），不是互相独立的机制——外层 aiAgentRunHandler.ts 的超时只是最后保底 */
+export type RunBudget = { deadlineAt: number; maxIterations: number; maxTokensPerCall: number; maxTotalTokens: number }
 export function createRunBudget(): RunBudget {
   // maxTokensPerCall 故意给得宽松：call_capability 的 arguments 里可能是用户一次粘贴的几百个运单号
   // （centerWaybillQuery/longTailTool 都没有对列表长度设上限），这个硬顶只用来堵"理论上无限"的缺口，
   // 不能顶到真实业务场景会用到的长度——8192 接近主流模型的默认输出上限，留足够余量。
-  return { deadlineAt: Date.now() + 8 * 60_000, maxIterations: MAX_ITERATIONS, maxTokensPerCall: 8192 }
+  // maxTotalTokens 是整个 run 累计的 prompt+completion：每一轮都会把整个对话重发一遍，所以这个数
+  // 随轮次是超线性增长的，它才是"链路太深/上下文太胖"真正会先撞到的那道墙。
+  return { deadlineAt: Date.now() + 8 * 60_000, maxIterations: MAX_ITERATIONS, maxTokensPerCall: 8192, maxTotalTokens: 400_000 }
+}
+
+/** 各段提示词的体量埋点：能力数涨上去之后"要不要继续压目录"看这个数据决定，不靠猜 */
+function logPromptSizeTelemetry(
+  capabilities: CapabilityDefinition[],
+  systemPrompt: string,
+  toolSchemas: ChatCompletionTool[],
+): void {
+  const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
+  const catalog = JSON.stringify(
+    capabilities.map((c) => ({ id: c.id, description: c.description, availableFields: c.availableFields })),
+  )
+  console.log(
+    '[aiAnalysis.promptSize]',
+    JSON.stringify({
+      capabilityCount: capabilities.length,
+      systemPromptBytes: bytes(systemPrompt),
+      catalogBytes: bytes(catalog),
+      authorityTableBytes: bytes(renderAuthorityTable(capabilities)),
+      glossaryBytes: bytes(JSON.stringify(BUSINESS_GLOSSARY)),
+      toolSchemasBytes: bytes(JSON.stringify(toolSchemas)),
+    }),
+  )
 }
 
 export type AgentRunArtifact =
@@ -84,6 +119,13 @@ const ANALYZE_DATASET_TOOL: ChatCompletionTool = {
       properties: {
         datasetId: { type: 'string', description: '之前某次能力调用结果里给的 datasetId' },
         question: { type: 'string', description: '要在这批数据上回答的具体问题' },
+        metricTerm: {
+          type: 'string',
+          description:
+            '如果这次要算的是业务术语对照表里某条已登记口径（比如某个达标率），填那条口径的术语名——' +
+            '系统会把口径原文直接交给写分析代码的那一步，按登记的口径算，不要你自己复述或发明判定规则。' +
+            '开放式问法（表里没有对应口径）不填这个字段。',
+        },
       },
       required: ['datasetId', 'question'],
     },
@@ -144,6 +186,25 @@ const DIRECT_REPLY_TOOL: ChatCompletionTool = {
 const FALLBACK_QUESTION = '没有理解你的问题，能换个说法再说一次吗？'
 
 /**
+ * 每一轮交给模型的工具清单：各能力的参数 schema + 5 个固定的流程工具。
+ * 导出给路由评测集复用（见 routingEval.ts）——评测必须看到跟线上完全一致的工具面，
+ * 否则测出来的路由行为没有意义。
+ */
+export async function buildOrchestratorToolSchemas(
+  capabilities: CapabilityDefinition[],
+  loadCandidates: (capability: CapabilityDefinition) => Promise<Record<string, unknown>>,
+): Promise<ChatCompletionTool[]> {
+  return [
+    ...(await Promise.all(capabilities.map(async (c) => buildCapabilityTool(c, await loadCandidates(c))))),
+    ANALYZE_DATASET_TOOL,
+    FINISH_ANSWER_TOOL,
+    ASK_USER_TOOL,
+    REPORT_UNSUPPORTED_TOOL,
+    DIRECT_REPLY_TOOL,
+  ]
+}
+
+/**
  * 大脑模型返回消息里跟决策相关的那一小部分形状，不依赖 SDK 的完整类型，方便单测直接构造。
  * 同 intentRouter.ts 原来的 RouterModelMessage 约定。
  */
@@ -154,7 +215,7 @@ export type OrchestratorModelMessage = {
 
 export type OrchestratorDecision =
   | { action: 'call_capability'; toolCallId: string; capabilityId: string; rawArgs: unknown }
-  | { action: 'analyze_dataset'; toolCallId: string; datasetId: string; question: string }
+  | { action: 'analyze_dataset'; toolCallId: string; datasetId: string; question: string; metricTerm?: string }
   | { action: 'finish_answer'; toolCallId: string }
   | { action: 'ask_user'; toolCallId: string; question: string }
   | { action: 'report_unsupported'; toolCallId: string; reason: string }
@@ -230,6 +291,7 @@ export function resolveOrchestratorDecision(
       toolCallId: toolCall.id,
       datasetId: typeof args.datasetId === 'string' ? args.datasetId : '',
       question: typeof args.question === 'string' ? args.question : '',
+      metricTerm: typeof args.metricTerm === 'string' && args.metricTerm.trim() ? args.metricTerm.trim() : undefined,
     }
   }
   if (capabilityIds.has(fn.name)) {
@@ -239,7 +301,8 @@ export function resolveOrchestratorDecision(
   return { action: 'clarify', question: FALLBACK_QUESTION }
 }
 
-function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): string {
+/** 导出给路由评测集复用（见 routingEval.ts）：评测要用跟线上一模一样的提示词，不能自己拼一份 */
+export function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): string {
   const today = new Date()
   const todayStr = today.toISOString().slice(0, 10)
   const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][today.getDay()]
@@ -264,52 +327,70 @@ function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): st
       null,
       2,
     ),
-    '系统内部业务术语对照表——用户的问题里出现这些词，先按这张表认出具体含义、该查哪个能力，' +
-      '不要凭自己的理解猜一个公式：',
+    '同一类值/同一个指标往往有多个能力都能返回，但"该用哪个"是定死的，不是看哪个方便——下面这张表就是定则，' +
+      '它来自各能力自己的声明，不是举例：',
+    renderAuthorityTable(capabilities),
+    '系统内部业务术语与口径登记表——用户的问题里出现这些词，先按这张表认出具体含义、该查哪个能力，' +
+      '不要凭自己的理解猜一个公式。hasDefinition 为 true 的术语已经登记了可执行口径：' +
+      '调 analyze_dataset 时把 metricTerm 填成这个术语名，系统会把口径原文直接交给写分析代码的那一步，' +
+      '**你不需要、也不要在 question 里自己复述那条口径的判定规则**（复述容易漏掉分母/空值/工作日这些细节）：',
     JSON.stringify(
-      BUSINESS_GLOSSARY.map((t) => ({ term: t.term, description: t.description, relatedCapabilityIds: t.relatedCapabilityIds, status: t.status })),
+      BUSINESS_GLOSSARY.map((t) => ({
+        term: t.term,
+        description: t.description,
+        hasDefinition: Boolean(t.definition),
+        relatedCapabilityIds: t.relatedCapabilityIds,
+        status: t.status,
+      })),
       null,
       2,
     ),
     '规则：',
-    '1) 每一步调用的结果都会原样保留在对话里，后面可以直接用前面某一步拿到的信息（比如站点编码）去填下一步' +
-      '调用的参数，不需要每一步都反问用户——这是你和用户之间真正的多轮工具调用，不是一次性选一个工具。',
-    '2) 某个问题如果有能力已经直接给出算好的指标（比如 24H 达标率有专门的能力覆盖），必须用那个能力，' +
-      '不要改用 analyze_dataset 在原始数据上自己重新推导——重新推导的口径可能跟官方统计不一致。' +
-      'analyze_dataset 只用于确实没有现成能力覆盖的开放式问法。',
+    ...ORCHESTRATOR_RULES,
+  ].join('\n\n')
+}
+
+/**
+ * 通用规则——刻意不含任何具体能力 id：能力对之间的知识（谁是权威来源、哪个口径是官方的、
+ * 调 A 前要先调 B）全部由各能力自己的 claims 声明，由上面那张权威来源表自动渲染出来。
+ * 这样新增能力只改它自己那个文件，不用回来改全局提示词；能力对的数量是 O(n²)，
+ * 一旦开始往这里写能力专属的 prose，能力数涨上去之后这段文本会膨胀、把关键规则的注意力稀释掉。
+ * core/capabilityClaims.test.ts 有一条护栏测试盯着这件事。
+ */
+export const ORCHESTRATOR_RULES: readonly string[] = [
+  '1) 每一步调用的结果都会原样保留在对话里，后面可以直接用前面某一步拿到的信息（比如站点编码）去填下一步' +
+    '调用的参数，不需要每一步都反问用户——这是你和用户之间真正的多轮工具调用，不是一次性选一个工具。',
+    '2) 上面那张表里标了"官方口径"的指标，必须调用它指明的那个能力拿结果，不要用 analyze_dataset 在原始数据上' +
+      '重新推导——重新推导的口径可能跟官方统计不一致；标了"简化口径"的字段只能用于单号级核对，不能当作大盘数字。' +
+      'analyze_dataset 只用于表里没有官方口径、确实没有现成能力覆盖的开放式问法。',
     '3) 调用能力报错或参数被拒绝时，看清楚错误信息，能自己修正（比如换一个候选名单里存在的名称、补全缺的字段）就' +
       '直接重试，不要一有报错就反问用户。',
     '4) 只有翻遍本次对话历史、确实没有足够信息判断该查什么（站点/供应商/时间范围等）时，才调用 ask_user 反问；' +
       '信息已经足够就直接继续，不要为了"确认一下我理解得对不对"而反问。',
-    '5) 调用 report_unsupported 之前，必须先翻一遍每个能力的 availableFields，确认真的没有任何能力的字段能覆盖这个问题' +
-      '（比如问包裹重量/体积，centerWaybillQuery 的 availableFields 里就有 businessTotalWeight/pickupWeight 这类字段，' +
-      '这种情况要调用那个能力再用 analyze_dataset 统计，不能直接 report_unsupported）；确认 availableFields 里也没有相关' +
-      '字段、问题又确实是想问业务数据相关的东西（比如问天气、问工资结算这类系统里压根没有的能力），才调用 report_unsupported；' +
-      '如果压根不是业务数据问题（寒暄、问你是谁/哪个AI、闲聊、骂人发泄情绪等），改用 direct_reply 友好简短地回一句，' +
-      '不要把能力列表甩给用户，对不礼貌的话也要保持平和礼貌、不说教。',
+  '5) 调用 report_unsupported 之前，必须先翻一遍每个能力的 availableFields，确认真的没有任何能力的字段能覆盖这个问题——' +
+    '用户问的词（重量、体积、时效、状态…）往往就对应着某个能力 availableFields 里现成的字段，只是 description 那段话' +
+    '没举到它；这种情况要调用那个能力再用 analyze_dataset 统计，不能直接 report_unsupported。确认 availableFields 里也' +
+    '没有相关字段、问题又确实是想问业务数据相关的东西（比如问天气、问工资结算这类系统里压根没有的能力），才调用 ' +
+    'report_unsupported；如果压根不是业务数据问题（寒暄、问你是谁/哪个AI、闲聊、骂人发泄情绪等），改用 direct_reply ' +
+    '友好简短地回一句，不要把能力列表甩给用户，对不礼貌的话也要保持平和礼貌、不说教。',
     '6) 已经拿到足够回答用户问题的数据后，调用 finish_answer 结束——不要无意义地反复调用。',
     '7) 每次只调用"回答用户最新这一次问题"真正需要的能力，判断标准是这次问题本身需要什么数据，不是"之前对话聊过什么话题"——' +
       '如果之前问过别的指标（比如 24H 达标率），这次问的是完全不同的东西（比如派件时间分布），就不要因为"顺手"或者"之前查过相关数据"' +
       '再调一遍不相关的能力，那样会浪费调用次数、还会让最终报告被无关内容带偏。',
     '8) 业务术语对照表里 status 标为 pending 的术语，没有能力能回答，必须调用 report_unsupported' +
       '说明"这个术语还没有接入数据源"——不能自己编一份判断规则或凑一个口径去猜，猜错了比说"不支持"更糟。',
-    '9) stationCode 这个参数在不同能力里的含义不一样：dispatch24h 的站点候选名单是真实的业务边界（只收录已经接入' +
-      '"出仓派签结算"配置的站点子集，没接入就是真的没有24H官方数据，必须在它给的候选名单里选）；centerWaybillQuery/' +
-      'stagnantWaybill/longTailOrders 的 stationCode 不是枚举出来的候选名单，而是自由字符串——站点是否真实存在、' +
-      '对应什么编码，要用 stationQuery 能力现查一遍动态核对（它查的是当前账号 token 下的全量责任站点），查到匹配就' +
-      '直接把这个编码传给要用的能力，不需要也不会再对一份候选名单校验一次。不要拿 dispatch24h 的候选名单去判断' +
-      '"这个站点查不了"——没接入24H结算配置的站点，centerWaybillQuery/stagnantWaybill/longTailOrders 仍然可能查得到。',
-    '10) 用 centerWaybillQuery 按时间范围查（没给具体运单号）时，必须先用 stationQuery 核对出站点编码再调用——' +
-      '这个能力底层的到件扫描查询接口是按单个站点查的，站点传错或不传，接口不会报错，而是悄悄返回另一个站点的数据，' +
-      '绝对不能在不确定站点编码的情况下先猜一个值就调用。',
-    '11) ' + UNTRUSTED_DATA_RULE,
-    '12) 如果要把某个已登记数据集（datasetId）里的某一列整列，当作另一个能力调用的某个数组型参数（比如要按' +
+    '9) 标识型参数（站点编码这类）不能凭猜测填，具体怎么取值按上面那张表：**参数自带候选名单的，直接在它 schema ' +
+      '的候选名单里选，不要绕去权威来源**——那份名单可能只是子集，外面查到的值反而会被参数校验拒掉；**参数没有候选' +
+      '名单的，先调用权威来源能力查出真实值再传**，系统会校验，猜的值会被直接拒绝（有些上游接口传错不报错，而是' +
+      '静默返回另一批数据）。表里标为"只是子集"或"属性值"的来源都不能当核对依据：子集里没有不代表查不到，' +
+      '属性值只是某条记录上的字段。',
+    '10) ' + UNTRUSTED_DATA_RULE,
+    '11) 如果要把某个已登记数据集（datasetId）里的某一列整列，当作另一个能力调用的某个数组型参数（比如要按' +
       '当前这批记录的某个标识字段去精确查另一个能力的详情，而不是另外猜一个范围参数去查，避免查出不对应的另一批数据）：' +
       '不要自己把这一列的值抄一遍写进参数——这批行从没进过你的上下文，你也看不全、抄多少都可能不准。改成把那个参数的值' +
       '写成 {"$datasetColumn": {"datasetId": "<之前的datasetId>", "field": "<数据集里的字段名>"}}，系统会在服务端' +
       '直接用那一列的真实值替换，不经过你手抄。只有确实需要"把两个数据集按某个字段对齐"时才用这个，普通参数照常直接填值。',
-  ].join('\n\n')
-}
+]
 
 function buildUnsupportedMessage(reason: string, capabilities: CapabilityDefinition[]): string {
   const supported = capabilities.map((c) => `「${c.description}」`).join('、')
@@ -334,6 +415,26 @@ function buildResumeContextNote(collected: CollectedCapabilityResult[]): string 
 /** composeFinalReport 必须知道"这次到底问的是什么"才能聚焦回答，不能只给它一堆收集到的数据 */
 function lastUserQuestion(messages: ChatMessage[]): string {
   return [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
+}
+
+/**
+ * 收尾时自动标注数字来源：模型按口径现场写代码算出来的数字，报告里必须说清楚它是现算口径，
+ * 不是运营系统的对账数字。确定性步骤，不交给模型自觉——同 autoVisualize/composeFinalReport 的处理方式。
+ *
+ * 以后接数值校验，校验结论也挂在这一层（同一条 caveat 里补"已校验/校验未通过"），不另开一套标记。
+ */
+function annotateComputedBy(collected: CollectedCapabilityResult[]): CollectedCapabilityResult[] {
+  return collected.map((entry) => {
+    if (entry.computedBy !== 'codegen') return entry
+    const source = entry.metricTerm
+      ? `这个结果是按业务术语表里「${entry.metricTerm}」的登记口径现场计算的`
+      : '这个结果是按本次问题现场写代码在原始明细上统计的'
+    const caveats = [...entry.result.caveats, `${source}，不是运营系统报表的对账数字`]
+    return {
+      ...entry,
+      result: entry.result.kind === 'analytics' ? { ...entry.result, caveats } : { ...entry.result, caveats },
+    }
+  })
 }
 
 export async function runAgentOrchestrator(
@@ -370,26 +471,37 @@ export async function runAgentOrchestrator(
   const client = createDeepSeekClient(apiKey)
   const model = process.env.DEEPSEEK_AI_ANALYSIS_MODEL?.trim() ?? 'deepseek-chat'
 
+  const systemPrompt = buildOrchestratorSystemPrompt(capabilities)
   const conversation: ChatCompletionMessageParam[] = [
-    { role: 'system', content: buildOrchestratorSystemPrompt(capabilities) },
+    { role: 'system', content: systemPrompt },
     ...(priorCheckpoint?.collected.length ? [{ role: 'system', content: buildResumeContextNote(priorCheckpoint.collected) } as ChatCompletionMessageParam] : []),
     ...buildLlmContext(messages).map((m) => ({ role: m.role, content: m.content }) as ChatCompletionMessageParam),
   ]
 
   const collected: CollectedCapabilityResult[] = [...(priorCheckpoint?.collected ?? [])]
+  /** 本次 run 登记过的数据集 → 产出它的能力，用于判断某列是不是权威来源（见 capabilityClaims.ts）。
+   *  恢复上一轮 checkpoint 时也一起带上：那些数据集可能还在有效期内，能直接当核对依据 */
+  const runDatasets: RunDataset[] = (priorCheckpoint?.collected ?? [])
+    .filter((c): c is CollectedCapabilityResult & { datasetId: string } => Boolean(c.datasetId))
+    .map((c) => ({ datasetId: c.datasetId, capabilityId: c.capabilityId }))
+  // 生产是多核 cluster：上一轮的数据集可能是在别的 worker 上登记的。先把"这轮可能被引用到的
+  // datasetId"（恢复的 checkpoint + 对话历史溯源里出现过的）补水到本进程，后续读取继续走同步路径
+  await hydrateDatasets([
+    ...runDatasets.map((d) => d.datasetId),
+    ...messages.flatMap((m) => Object.keys(m.metadata?.datasetFields ?? {})),
+  ])
   const budget = createRunBudget()
+  let usedTokens = 0
 
-  for (let iteration = 0; iteration < budget.maxIterations && Date.now() < budget.deadlineAt; iteration += 1) {
+  for (
+    let iteration = 0;
+    iteration < budget.maxIterations && Date.now() < budget.deadlineAt && usedTokens < budget.maxTotalTokens;
+    iteration += 1
+  ) {
     if (await checkPauseRequested()) return { status: 'paused', summary: buildPausedSummary(collected), collected }
 
-    const toolSchemas: ChatCompletionTool[] = [
-      ...(await Promise.all(capabilities.map(async (c) => buildCapabilityTool(c, await loadCandidatesCached(c))))),
-      ANALYZE_DATASET_TOOL,
-      FINISH_ANSWER_TOOL,
-      ASK_USER_TOOL,
-      REPORT_UNSUPPORTED_TOOL,
-      DIRECT_REPLY_TOOL,
-    ]
+    const toolSchemas = await buildOrchestratorToolSchemas(capabilities, loadCandidatesCached)
+    if (iteration === 0) logPromptSizeTelemetry(capabilities, systemPrompt, toolSchemas)
 
     // tool_choice: 'required' 不是可选的——实测发现模型拿到足够信息后会倾向直接用大段文字回答、
     // 不调用任何 function，这种"没调工具"的回复会被当成 clarify（见 resolveOrchestratorDecision），
@@ -404,6 +516,8 @@ export async function runAgentOrchestrator(
       tool_choice: 'required',
       messages: conversation,
     })
+    usedTokens += completion.usage?.total_tokens ?? 0
+    console.log('[aiAnalysis.tokens]', JSON.stringify({ iteration, callTokens: completion.usage?.total_tokens ?? 0, usedTokens }))
     const message = completion.choices[0]?.message
     const decision = resolveOrchestratorDecision(message, capabilityIds)
 
@@ -417,12 +531,13 @@ export async function runAgentOrchestrator(
         // 要不要配图、配什么图，不是模型在这里要决定的事——完全由 collected 的数据形状决定
         // （见 autoVisualize.ts 顶部注释），跟 composeFinalReport 一样是收尾时自动触发的确定性步骤。
         const question = lastUserQuestion(messages)
-        const chartableRows = pickChartableRows(collected)
+        const results = annotateComputedBy(collected)
+        const chartableRows = pickChartableRows(results)
         const [report, visualization] = await Promise.all([
-          composeFinalReport(collected, question, false, Boolean(chartableRows)),
+          composeFinalReport(results, question, false, Boolean(chartableRows)),
           chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
         ])
-        return { status: 'done', report, results: collected, visualization }
+        return { status: 'done', report, results, visualization }
       }
       if (message) conversation.push(message as ChatCompletionMessageParam)
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: veto.message }) })
@@ -444,17 +559,44 @@ export async function runAgentOrchestrator(
         conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: DUPLICATE_CALL_MESSAGE }) })
         continue
       }
+      // 指定了口径但表里没有：必须明确报错让模型自纠，不能静默退化成"按问题字面意思自己发明一套算法"
+      if (decision.metricTerm && !findGlossaryTerm(decision.metricTerm)?.definition) {
+        conversation.push({
+          role: 'tool',
+          tool_call_id: decision.toolCallId,
+          content: JSON.stringify({
+            error: `业务术语对照表里没有"${decision.metricTerm}"这条已登记口径。要么填表里 hasDefinition 为 true 的术语名，要么不填 metricTerm 按开放式问法处理。`,
+          }),
+        })
+        continue
+      }
       calledSignatures.add(analyzeSignature)
       await emit(`正在分析数据（${decision.question}）…`)
-      const analyzed = await analyzeDataset(decision.datasetId, decision.question, emit)
+      const metricDefinition = findGlossaryTerm(decision.metricTerm ?? '')?.definition
+      const analyzed = await analyzeDataset(decision.datasetId, decision.question, emit, metricDefinition)
+      // compute 型口径把逐单判定回写进数据集的 computedField 字段后，还要按什么维度拆分（供应商/站点…）
+      // 留给模型自己再调一次 analyze_dataset 决定——这条提示必须真的进到模型看到的 tool 结果里，
+      // 不能只留在 collected 的 caveats 里（那个只喂给收尾报告，当轮模型看不到，不会触发它追问）
+      const breakdownHint =
+        analyzed.ok && analyzed.computedField
+          ? `这是整体口径，已把每一单的判定写进 ${analyzed.computedField} 字段（"Y"达标/"N"未达标/""判定不了）。` +
+            `如果问题要按供应商/站点/日期等维度拆分，对同一个 datasetId=${decision.datasetId} 再调一次 analyze_dataset（不要填 metricTerm），` +
+            `直接按维度字段分组统计 ${analyzed.computedField}，不要重新推导这条口径的判定规则。`
+          : undefined
       if (analyzed.ok) {
         const analyzedFields = Object.keys(describeDataset(decision.datasetId)?.fieldDescriptions ?? {})
+        // 口径填了 compute：analyzeDataset 直接用确定性函数算的，不是模型写代码算的，两者在报告/前端
+        // 要分开标注（见 CollectedCapabilityResult.computedBy 的注释）
+        const computedByFn = Boolean(metricDefinition?.compute)
         collected.push({
           capabilityId: 'analyzeDataset',
           glossary: {},
-          result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: [] },
+          result: { kind: 'content', content: JSON.stringify(analyzed.result), caveats: breakdownHint ? [breakdownHint] : [] },
           datasetId: decision.datasetId,
           fields: analyzedFields,
+          computedBy: computedByFn ? 'fn' : 'codegen',
+          generatedCode: computedByFn ? undefined : analyzed.code,
+          metricTerm: decision.metricTerm,
         })
         pendingFieldGap = undefined // 这次分析没缺字段，说明换了个角度能回答，之前的缺口不再构成阻碍
       } else if (analyzed.missingFields?.length) {
@@ -463,7 +605,9 @@ export async function runAgentOrchestrator(
         )
         pendingFieldGap = { missingFields: analyzed.missingFields, candidates } // 覆盖式更新，以最近一次失败为准
       }
-      const toolResultContent = analyzed.ok ? { ok: true, result: analyzed.result } : { ok: false, error: analyzed.error }
+      const toolResultContent = analyzed.ok
+        ? { ok: true, result: analyzed.result, ...(breakdownHint ? { hint: breakdownHint } : {}) }
+        : { ok: false, error: analyzed.error }
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(toolResultContent) })
       continue
     }
@@ -486,6 +630,18 @@ export async function runAgentOrchestrator(
     const validated = capability.validateParams(resolvedArgs.args, candidates)
     if (!validated.ok) {
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: validated.error }) })
+      continue
+    }
+    // 标识型入参（站点编码这类）必须来自权威来源能力查出来的真实值，不能由模型猜——有些上游接口
+    // 传错不报错、而是静默返回另一批数据，靠提示词说服挡不住，这里是代码级硬约束
+    const authoritativeCheck = await verifyAuthoritativeInputs(
+      capability,
+      validated.params,
+      collectAuthoritativeColumns(runDatasets, capabilities),
+      async (datasetId, field) => getDatasetColumn(datasetId, field),
+    )
+    if (!authoritativeCheck.ok) {
+      conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: authoritativeCheck.error }) })
       continue
     }
     const callSignature = `${capability.id}::${JSON.stringify(validated.params)}`
@@ -521,13 +677,14 @@ export async function runAgentOrchestrator(
         return { status: 'paused', summary: buildPausedSummary(collected), collected }
       }
       if (fetched.kind === 'computed') {
-        collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result })
+        collected.push({ capabilityId: capability.id, glossary: capability.glossary, result: fetched.result, computedBy: 'fn' })
         conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(fetched.result) })
       } else {
         // 注意：存进 registerDataset 的必须是未裁剪的全量 rows——这批数据后面会原样喂给 vm 沙箱做真实统计
         // 计算（见 analyzeDataset/codeGenReducer），裁剪字段长度会让涉及这些字段的计算结果悄悄算错，
         // 且不会有任何 caveat 提示。裁剪只能加在"展示给模型看的样例"这一层，下面单独对 sampleRows 处理。
         const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions)
+        runDatasets.push({ datasetId, capabilityId: capability.id })
         const description = describeDataset(datasetId)
         // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
         // 否则模型只是看了样例就直接 finish_answer（小批量查询常见：样例就是全部数据，模型会
@@ -544,6 +701,7 @@ export async function runAgentOrchestrator(
           result: { kind: 'content', content: JSON.stringify(sanitizedSampleRows), caveats },
           datasetId,
           fields: Object.keys(description?.fieldDescriptions ?? {}),
+          computedBy: 'fn',
         })
         conversation.push({
           role: 'tool',
@@ -564,10 +722,11 @@ export async function runAgentOrchestrator(
     return { status: 'done', report: '这个问题涉及的信息比较多，没能在限定的调用次数内查全，换个更具体的问法再试一次。', results: collected }
   }
   const question = lastUserQuestion(messages)
-  const chartableRows = pickChartableRows(collected)
+  const results = annotateComputedBy(collected)
+  const chartableRows = pickChartableRows(results)
   const [report, visualization] = await Promise.all([
-    composeFinalReport(collected, question, true, Boolean(chartableRows)),
+    composeFinalReport(results, question, true, Boolean(chartableRows)),
     chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
   ])
-  return { status: 'done', report, results: collected, visualization }
+  return { status: 'done', report, results, visualization }
 }

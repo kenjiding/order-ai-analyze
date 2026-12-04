@@ -136,6 +136,7 @@ const REGION_MAP_CENTER: Record<string, { lng: number; lat: number }> = {
   TAS: { lng: 147.3272, lat: -42.8821 }, // 霍巴特
   ACT: { lng: 149.13, lat: -35.2809 }, // 堪培拉
   NT: { lng: 130.8456, lat: -12.4634 }, // 达尔文
+  NZ: { lng: 174.7633, lat: -36.8485 }, // 奥克兰
 }
 
 /** 账号「州/区域」→ 地图默认定位。未知/未设置州（如超管）兜底阿德莱德，与 resolveRegionTz 同一约定 */

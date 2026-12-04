@@ -70,6 +70,10 @@ export const longTailCapability: CapabilityDefinition = {
     waybillNo: '运单号',
   },
   availableFields: FIELD_DESCRIPTIONS,
+  claims: [{ field: 'waybillNo', type: 'waybill.no', role: 'key' }],
+  inputClaims: [
+    { param: 'stationCode', type: 'station.code', providedBy: ['stationQuery'], mustComeFromAuthoritativeSource: true },
+  ],
 
   async loadCandidates(): Promise<Record<string, unknown>> {
     return {} // 站点不枚举候选名单，见 validateLongTailParams 顶部注释

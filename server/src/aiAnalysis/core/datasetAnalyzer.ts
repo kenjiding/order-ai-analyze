@@ -1,17 +1,28 @@
 import { randomUUID } from 'node:crypto'
 import { runCodeGenReducer, type CodeGenReducerResult } from '../codeGenReducer'
+import { renderMetricDefinition, type MetricDefinition } from './businessGlossary'
 import { assertWithinDatasetLimit } from './datasetLimits'
+import { createShortTermCache } from './shortTermCache'
 
 /**
  * 任何能力返回的开放式数据集，登记在这里换一个 datasetId——原始 rows 永远不进模型的对话上下文，
  * 模型只看到 describeDataset() 给的小摘要，需要分析时再凭 datasetId 调 analyzeDataset。
- * 模式抄 centerWaybillQueryTool.ts 原来的 waybillRowCache：进程内 Map + TTL，不是跨进程/持久化缓存，
- * 够用即可，真要扛横向扩容再换 Redis。
+ *
+ * 进程内 Map 是主存储（同一个 run 内的读写都走它，全程同步、零网络）；小数据集额外写一份到 Redis，
+ * 这样用户下一轮追问引用上一轮的 datasetId、或者 job 恢复 checkpoint 时落到了别的 worker，
+ * 也还能拿到数据——生产是多核 cluster，只靠进程内 Map 的话追问必然"刚查过的又要重查"。
+ *
+ * 为什么只共享小数据集：orchestrator.ts 的 MAX_CACHEABLE_DATASET_ROWS 那段注释有实测结论——
+ * 10 万行 JSON.stringify 要阻塞事件循环约 240ms、产生 90MB 字符串，还会一条就吃掉 Redis maxmemory
+ * 的大半触发 allkeys-lru 把别的缓存全冲掉。大数据集继续只放进程内，跨 run 拿不到时
+ * analyzeDataset 会返回"数据集已过期或不存在，请先重新调用对应的数据源获取数据"，模型能据此自纠。
  */
 const DATASET_TTL_MS = 10 * 60 * 1000
+const MAX_SHAREABLE_DATASET_ROWS = 10_000
 
 type DatasetEntry = { rows: Record<string, string>[]; fieldDescriptions: Record<string, string>; cachedAt: number }
 const datasets = new Map<string, DatasetEntry>()
+const sharedDatasets = createShortTermCache<DatasetEntry>({ namespace: 'dataset', ttlMs: DATASET_TTL_MS })
 
 function pruneExpired(now: number): void {
   for (const [id, entry] of datasets) {
@@ -40,8 +51,28 @@ export function registerDataset(rows: Record<string, string>[], fieldDescription
   assertWithinDatasetLimit(rows.length)
   pruneExpired(now)
   const datasetId = randomUUID()
-  datasets.set(datasetId, { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now })
+  const entry: DatasetEntry = { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now }
+  datasets.set(datasetId, entry)
+  // 不 await：本 run 的读取都走进程内 Map，Redis 这一份只给"下一轮/别的 worker"用；
+  // shortTermCache.set 内部已经捕获并记日志，不会把异常漏出来
+  if (rows.length <= MAX_SHAREABLE_DATASET_ROWS) void sharedDatasets.set(datasetId, entry)
   return datasetId
+}
+
+/**
+ * 把别的进程/上一轮登记的数据集补水到本进程的 Map 里，让后续所有读取继续走同步路径。
+ * 在 run 开始时调用一次，范围是"模型这轮可能引用到的 datasetId"：恢复的 checkpoint 里带的，
+ * 以及对话历史溯源信息里出现过的（见 messageMetadata.ts / contextManager.ts）。
+ */
+export async function hydrateDatasets(datasetIds: readonly string[], now = Date.now()): Promise<number> {
+  const missing = [...new Set(datasetIds)].filter((id) => id && !getDataset(id, now))
+  if (!missing.length) return 0
+  const found = await sharedDatasets.mget(missing)
+  for (const [datasetId, entry] of found) {
+    // cachedAt 按补水时间算：Redis 侧 getex 本身就是读到即续命的滑动 TTL，两边语义保持一致
+    datasets.set(datasetId, { ...entry, cachedAt: now })
+  }
+  return found.size
 }
 
 export type DatasetDescription = {
@@ -78,16 +109,54 @@ export function getDatasetColumn(datasetId: string, field: string, now = Date.no
   return entry.rows.map((row) => row[field] ?? '')
 }
 
-export type AnalyzeDatasetResult = { ok: true; result: unknown } | { ok: false; error: string; missingFields?: string[] }
+export type AnalyzeDatasetResult =
+  /** code 是实际算出这个结果的那段代码，往上带给调用方留档（见 codeGenReducer.ts 的 CodeGenReducerResult） */
+  | { ok: true; result: unknown; code: string; computedField?: string }
+  | { ok: false; error: string; missingFields?: string[] }
+
+/**
+ * compute 算出的 perRow（{运单号: 'Y'|'N'|''}）回写进这份数据集的每一行，让"要不要按某个维度拆分"
+ * 这件事可以留给后续一次开放式 analyze_dataset（不填 metricTerm）用这个字段分组统计——判定结果已经是
+ * 确定性函数算好的，不需要也不该让模型重新发明一遍口径，只是统计维度模型可以自己定（按供应商/站点/日期…）。
+ * 没有这一步的话，compute 型口径只能回答整体汇总，回答不了"各供应商分别是多少"这类问法（真实反馈：
+ * 问"ADL DS 各供应商 11点出仓率"只拿到整体 98.81%，答不出按供应商拆分）。
+ */
+const METRIC_VERDICT_FIELD = 'metricVerdict'
+
+function isRateResult(value: unknown): value is { perRow: Record<string, string> } {
+  return typeof value === 'object' && value !== null && 'perRow' in value && typeof (value as { perRow: unknown }).perRow === 'object'
+}
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
 export async function analyzeDataset(
   datasetId: string,
   question: string,
   emit?: (label: string) => Promise<void>,
+  /** 已登记业务口径：有口径就必须按口径算，没有才是开放式问法 */
+  metricDefinition?: MetricDefinition,
 ): Promise<AnalyzeDatasetResult> {
   const entry = getDataset(datasetId)
   if (!entry) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
-  const generated: CodeGenReducerResult = await runCodeGenReducer(question, entry.rows, entry.fieldDescriptions, emit)
-  return generated.ok ? { ok: true, result: generated.result } : { ok: false, error: generated.error, missingFields: generated.missingFields }
+  // 口径填了 compute：直接用这个确定性函数算，模型不参与，不打 LLM
+  if (metricDefinition?.compute) {
+    const result = metricDefinition.compute(entry.rows)
+    if (isRateResult(result)) {
+      for (const row of entry.rows) row[METRIC_VERDICT_FIELD] = result.perRow[row.waybillNo?.trim() ?? ''] ?? ''
+      entry.fieldDescriptions[METRIC_VERDICT_FIELD] =
+        '刚才这次 analyze_dataset 按口径算出的逐单判定（"Y"达标/"N"未达标/""判定不了）——只对最近一次算的那条口径有效，' +
+        '换一条口径会被覆盖。要按某个维度（供应商/站点/日期…）拆分这个达标率，直接拿这个字段分组统计，不要重新推导判定规则。'
+      return { ok: true, result, code: '', computedField: METRIC_VERDICT_FIELD }
+    }
+    return { ok: true, result, code: '' }
+  }
+  const generated: CodeGenReducerResult = await runCodeGenReducer(
+    question,
+    entry.rows,
+    entry.fieldDescriptions,
+    emit,
+    metricDefinition ? renderMetricDefinition(metricDefinition) : undefined,
+  )
+  return generated.ok
+    ? { ok: true, result: generated.result, code: generated.code }
+    : { ok: false, error: generated.error, missingFields: generated.missingFields }
 }

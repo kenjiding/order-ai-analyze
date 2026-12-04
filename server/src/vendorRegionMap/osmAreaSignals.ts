@@ -28,6 +28,9 @@ const OVERPASS_URLS = ['https://overpass.openstreetmap.fr/api/interpreter', 'htt
 const REQUEST_TIMEOUT_MS = 25_000
 /** 公共 Overpass 实例建议 ≤1 req/s，缓存未命中时串行请求，请求之间留间隔避免被限流/封禁 */
 const REQUEST_GAP_MS = 1_100
+/** 端点全挂时冷却，避免地图每开一次就对同一批缺缓存区域连打 + 刷屏 */
+const OVERPASS_COOLDOWN_MS = 30 * 60 * 1000
+let overpassCooldownUntil = 0
 
 export type AreaSignal = {
   zipCode: string
@@ -95,6 +98,7 @@ type OsmCounts = {
 }
 
 async function queryOverpassCounts(bbox: Bbox): Promise<OsmCounts | null> {
+  const failures: string[] = []
   for (const url of OVERPASS_URLS) {
     try {
       const response = await fetch(url, {
@@ -109,7 +113,7 @@ async function queryOverpassCounts(bbox: Bbox): Promise<OsmCounts | null> {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       })
       if (!response.ok) {
-        console.warn(`[vendor-region-map] Overpass(${url}) 区域信号查询失败 HTTP ${response.status}`)
+        failures.push(`${url} HTTP ${response.status}`)
         continue
       }
       const json = (await response.json()) as OverpassResponse
@@ -117,10 +121,16 @@ async function queryOverpassCounts(bbox: Bbox): Promise<OsmCounts | null> {
       const [commercialCount = 0, buildingCount = 0, apartmentCount = 0, commercialBuildingCount = 0] = totals
       return { commercialCount, buildingCount, apartmentCount, commercialBuildingCount }
     } catch (error) {
-      console.warn(`[vendor-region-map] Overpass(${url}) 区域信号查询异常`, {
-        message: error instanceof Error ? error.message : String(error),
-      })
+      failures.push(`${url} ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+  // 全挂时只在进入冷却时打一条，不按郊区×端点刷屏
+  if (Date.now() >= overpassCooldownUntil) {
+    overpassCooldownUntil = Date.now() + OVERPASS_COOLDOWN_MS
+    console.warn(
+      `[vendor-region-map] Overpass 不可用，区域信号回填暂停 ${Math.round(OVERPASS_COOLDOWN_MS / 60_000)} 分钟`,
+      { failures },
+    )
   }
   return null
 }
@@ -186,6 +196,7 @@ export function backfillAreaSignalsInBackground(areas: AreaSignalRequest[]): voi
 
 async function runBackfill(areas: AreaSignalRequest[]): Promise<void> {
   if (areas.length === 0) return
+  if (Date.now() < overpassCooldownUntil) return
 
   const db = getDb()
   const t = schema.vendorRegionAreaSignals
@@ -202,11 +213,12 @@ async function runBackfill(areas: AreaSignalRequest[]): Promise<void> {
   for (const area of missing) inFlight.add(`${area.zipCode}\0${area.suburb}`)
   try {
     for (const area of missing) {
+      if (Date.now() < overpassCooldownUntil) break
       const bbox = geometryBbox(area.geometry)
       const areaKm2 = bboxAreaKm2(bbox)
       const counts = await queryOverpassCounts(bbox)
+      if (!counts) break // 端点全挂：已进冷却，整批停，别继续打剩余郊区
       await sleep(REQUEST_GAP_MS)
-      if (!counts) continue
 
       await db
         .insert(t)

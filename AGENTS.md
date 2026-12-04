@@ -111,6 +111,40 @@
 
 此外，若页面本身需要 i18n 文案（表单、列表、按钮文案等），按 `src/i18n/index.ts` 顶部注释的流程在 `I18N_NAMESPACES` 注册新 namespace，并补齐 `locales/zh-CN/<ns>.json` 与 `locales/en/<ns>.json`。
 
+### AI 分析 agent 的两条接入路径（本仓库约定，强制）
+
+这个 agent 跟运营系统是分开的两件东西：运营系统是枚举代码写的固定流程；agent 只做「取数 → 按口径让模型自己写代码分析」。**不要把运营系统封装好的业务逻辑搬进 `aiAnalysis/`**（通用接口和基础函数可以复用：iMile 客户端、时区原语、token 获取、沙箱、缓存）。
+
+所以新增东西时先分清是哪一类：
+
+| 要加的东西 | 走哪条路 |
+|---|---|
+| 新的**数据来源**（一个上游接口） | 加一个取数能力 |
+| 新的**业务指标/判定规则**（达标率、时效、口径变体） | 往口径登记表加一条，**不要加能力、也不要加算好的字段** |
+
+#### A. 新增取数能力（`server/src/aiAnalysis/*Tool.ts`）
+
+**只允许改它自己那个文件 + 注册表 + 评测用例**，不要回头往 `core/orchestrator.ts` 的全局规则里加能力专属说明。能力之间的知识（谁是权威来源、调 A 之前要先调 B、哪些列能互相对齐）通过 `claims` / `inputClaims` 声明，系统提示词里的权威来源表会自动渲染——`core/capabilityClaims.test.ts` 有护栏盯着"规则文本里不得出现能力 id"。
+
+1. 在 `toolRegistry.ts` 注册。
+2. 能力只做**取数和数据准备**（join 另一个接口的字段、时区换算、按配置名单打标），**不做业务判定**。达标/时效这类公式属于口径，见 B。
+3. `availableFields` **只放一行短标签**。长说明放随数据集返回的 `fieldDescriptions`（参考 `centerWaybillQueryTool.ts` 的 `FIELD_LABELS` / `FIELD_NOTES` 拆分）——目录每轮请求都要重发，单个能力进目录的体量有 6KB 上限，护栏测试强制。
+4. 给"参与链式调用判断"的那几个字段声明 `claims`：`authoritative`（某个标识的全集/真值来源，一个语义类型只能有一个）、`attribute`（结果记录上的属性，不是全集）、`key`（可跨数据集对齐的列——同一语义类型的多个 key 会被渲染成"这几列能对齐"，模型靠它发现链式归属）。属性类字段（收件人、重量、时间戳…）不用声明。
+5. 入参如果是标识型（站点编码这类"传错了上游接口不报错、而是静默返回另一批数据"的参数），声明 `inputClaims` 的 `providedBy`（只能指向该语义类型的权威来源）+ `mustComeFromAuthoritativeSource: true`，orchestrator 会在调用前做确定性校验，不靠提示词说服模型。
+6. **必须往 `routingEval.ts` 的 `ROUTING_CASES` 加一条代表问法**（以及跟相近能力之间"不能串台"的用例），`npm run eval:ai-routing` 跑。
+
+#### B. 新增业务口径（`server/src/aiAnalysis/core/businessGlossary.ts`）
+
+1. 加一条带 `definition` 的术语。四个子字段**必填**，护栏测试强制——这四处正是模型最容易自由发挥的地方：
+   - `rule`：判定规则
+   - `fields`：必须用哪些字段（`deliveryTime`/`signDate` 是墨尔本时间，`xxxLocal` 是站点所在州当地时间；按"几点前"这类时钟判断必须点名 Local 字段，另有护栏测试盯）
+   - `denominator`：分母
+   - `unknown`：空值怎么算（空不等于未达标）
+   - 涉及日历的再加 `workday`（周六日不算工作日，不考虑公共假期和周末临时开仓）
+2. 口径原文只走 `analyze_dataset` 的 `metricTerm` 交给写代码的那个模型，**不进 orchestrator 的提示词**。
+3. **必须往 `metricEval/fixtures/*.json` 的 `expected` 补这条口径的黄金标准**（逐单判定 + 聚合），`npm run eval:ai-metric` 跑，它会连跑 3 次检查稳定性。不补的话这条口径的数值就没人盯着。
+4. 某条指标以后必须精确、不接受任何波动时，给这条口径填 `compute?`（直接用代码算）或 `verify?`（旁路校验）——**挂在口径上，不是新建一个能力**，否则又退回"每个指标一个能力"的老路。
+
 ## 后端工程规范
 
 - 路由 / 控制器层只处理协议适配、参数解析和响应组装。

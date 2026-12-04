@@ -4,7 +4,6 @@ import { classifyClientCodeBrand } from '../../../shared/clientCode/platformClie
 import { getDb, schema } from '../db'
 import { getGlobalImileToken } from '../feishu/globalImileToken'
 import { iMileStrToMs, localDateTimeInTz, resolveRegionTz, type AusTz } from '../imile/ausTimezone'
-import { computeBefore11ThresholdMs, isBefore11Exit } from '../imile/before11Exit'
 import { queryImileInboundScansExport } from '../imile/inbound'
 import {
   inboundCacheToday,
@@ -148,64 +147,53 @@ async function lookupScanDates(
   return new Map(Object.entries(result))
 }
 
-/** 表头 Chinese → 字段名反过来：字段名 → 中文含义，喂给核心层的通用数据集分析器当"这批数据有哪些字段"的说明 */
-const FIELD_DESCRIPTIONS: Record<string, string> = {
+/**
+ * 字段名 → 短中文含义（表头 Chinese → 字段名 反过来），进 orchestrator 的能力目录当路由信号用。
+ * 这里只能放一行短标签：长口径说明放下面的 FIELD_NOTES，它只在真正用到这批数据的时候才需要。
+ * 目录是每一轮请求都要重发的，能力数涨到 20-30+ 之后，每个能力往目录里塞几段 300 字的口径说明，
+ * 既烧 token 也会把关键规则的注意力稀释掉（见 core/capabilityClaims.ts 顶部注释）。
+ */
+const FIELD_LABELS: Record<string, string> = {
   ...Object.fromEntries(Object.entries(CENTER_WAYBILL_QUERY_COLUMN_MAP).map(([zh, field]) => [field, zh])),
-  dispatch24hMet: '24H 派签：按「签收时间-派件时间<=24小时」简化口径算好的逐单结果：Y=达标，N=未达标，空=未知（缺签收或派件时间），不要自己用 deliveryTime/signDate 重新算一遍',
-  dispatch48hMet: '2D：按「签收时间-入站时间(scanDate)<=48小时」算好的逐单结果——注意口径跟 24H 派签不一样，不是用派件时间，是用入站时间，不要自己重新算',
-  dispatch72hMet: '3D：按「签收时间-入站时间(scanDate)<=72小时」算好的逐单结果，口径同 dispatch48hMet，窗口是 72 小时，不要自己重新算',
-  dispatch96hMet: '4D：按「签收时间-入站时间(scanDate)<=96小时」算好的逐单结果，口径同 dispatch48hMet，窗口是 96 小时，不要自己重新算',
+  scanDate: '入站时间（到件扫描时间），ND 时效的起点',
+  clientCodeBrand: '平台归属：temu/shein/local/other，已算好',
+  deliveryTime: '派件时间（墨尔本本地时间）',
+  signDate: '签收时间（墨尔本本地时间）',
+  deliveryTimeLocal: '派件时间（派件站点所在州的当地时间）',
+  signDateLocal: '签收时间（签收站点所在州的当地时间）',
+}
+
+/**
+ * 口径说明/使用警告：只随数据集结果返回（给 analyze_dataset 和报告生成用），不进能力目录。
+ * 这些知识只在"真的要用这个字段算东西"的时候才有用，调用前的路由判断不需要它们。
+ */
+const FIELD_NOTES: Record<string, string> = {
   scanDate:
-    '入站时间（到件扫描记录里的扫描时间），2D/3D/4D 口径用这个字段而不是派件时间；查不到对应的到件扫描记录时为空，此时 dispatch48hMet/dispatch72hMet/dispatch96hMet 也会是空。' +
-    'ND 时效的通用公式是「签收时间-入站时间<=N*24小时」，2D/3D/4D 分别是 N=2/3/4 已经算好 dispatch48hMet/dispatch72hMet/dispatch96hMet 这三个字段；' +
-    '问到 5D 及以上这种没有现成字段的，直接用这个公式（N*24小时）对 scanDate/signDate 调 analyze_dataset 自己统计，不是没有口径',
-  before11ExitMet: '11点出仓：派件时间是否在到件日的下一个分拣工作日（出仓日）当地时间 11:00 之前算好的逐单结果：Y=达标，N=未达标，空=未知（缺到件时间或派件时间）——跟"出仓派签达成分析"官方统计用的是同一套判定函数，但这里不接假期日历覆盖表，是单号/小批量核对口径，不是站点级官方出仓率，不要自己重新算',
+    '入站时间（到件扫描记录里的扫描时间），不是派件时间——2D/3D/4D/ND 这类时效口径的起点是它；' +
+    '查不到对应的到件扫描记录时为空，此时所有以入站时间为起点的时效都判定不了（未知，不代表未达标）',
   clientCodeBrand: '按 clientCode 分出的平台归属：temu=命中 Temu 专属 clientCode 名单，shein=命中 Shein 专属 clientCode，local=命中"优先客户配置"（即本地件），other=以上都不是——已经按项目唯一的 shared/clientCode/platformClientCodes 名单判断好，不要自己猜 clientCode 规则',
   deliveryTime: '派件时间，iMile 接口原样返回的墨尔本本地时间字符串——算两个时间点的时间差（比如判断是否<=24小时）可以直接用，但不能当成派件站点的本地时钟时间，各州相对墨尔本有时差',
   signDate: '签收时间，同 deliveryTime，是墨尔本本地时间字符串，不是派件站点本地时间',
   deliveryTimeLocal: '派件时间，已经按这个运单派件网点（dispatchStation）所在州的时区从墨尔本时间转换成当地本地时间——判断"几点前/几点后派件"这类按当地时钟时间的问法，必须用这个字段，不要用 deliveryTime 原始墨尔本时间直接比较',
   signDateLocal: '签收时间，同 deliveryTimeLocal，已转换成签收站点所在州的当地本地时间',
+  dispatchStationTz: '这个运单派件网点所在州的 IANA 时区标识，内部换算用，不是业务字段，一般不需要用它回答问题',
 }
+
+/** 随数据集返回的完整字段说明：短标签打底，有长口径说明的字段用长说明覆盖 */
+const FIELD_DESCRIPTIONS: Record<string, string> = { ...FIELD_LABELS, ...FIELD_NOTES }
 
 /**
- * 「较早时间点-较晚时间点<=N小时」是 24H 派签/2D/3D 这几个能力描述里写死的简化口径，不是开放问法，
- * 没理由每次都现场让模型生成一段日期计算代码（见 dispatch24hMetricSpec.ts 的约定：计算永远在代码里，
- * 模型不参与）。这里算好挂在每一行上，之后 analyzeDataset 只读现成结果，不用自己心算时间差。
+ * 这个能力只负责取数和数据准备，不做业务判定。
+ *
+ * 以前这里有 computeDispatch24hMet / compute2D3DMet / computeBefore11ExitMet 三个函数，把 24H 派签、
+ * 2D/3D/4D、11点出仓逐单算成 Y/N/空 挂在每一行上。已经移除：这些是业务口径，现在登记在
+ * core/businessGlossary.ts，由模型按口径原文现场写代码在沙箱里算（见 codeGenReducer 的 metricDefinition）。
+ *
+ * 为什么要移除而不是留着：每加一个指标就在这里加一个算好的字段，等于把业务逻辑枚举进 agent——
+ * 指标越多字段越多，而且只能回答"已经被枚举过"的问法（问 5D 就没有字段可用）。口径化之后，
+ * 新增同族指标是口径表里加一条，这个文件不用动。数值准不准由 metricEval/ 的数值评测集盯着。
  */
-function computeWithinHoursMet(earlierTime: string | undefined, laterTime: string | undefined, hours: number): 'Y' | 'N' | '' {
-  const earlier = earlierTime?.trim()
-  const later = laterTime?.trim()
-  if (!earlier || !later) return ''
-  const earlierMs = new Date(earlier.replace(' ', 'T')).getTime()
-  const laterMs = new Date(later.replace(' ', 'T')).getTime()
-  if (Number.isNaN(earlierMs) || Number.isNaN(laterMs)) return ''
-  return laterMs - earlierMs <= hours * 60 * 60 * 1000 ? 'Y' : 'N'
-}
-
-/** 24H 派签：签收时间-派件时间<=24小时 */
-export function computeDispatch24hMet(row: { deliveryTime?: string; signDate?: string }): 'Y' | 'N' | '' {
-  return computeWithinHoursMet(row.deliveryTime, row.signDate, 24)
-}
-
-/** 2D/3D：签收时间-入站时间(scanDate)<=48/72小时——跟 24H 派签不是同一个起点字段，不能共用 computeDispatch24hMet 的参数 */
-export function compute2D3DMet(row: { scanDate?: string; signDate?: string }, hours: number): 'Y' | 'N' | '' {
-  return computeWithinHoursMet(row.scanDate, row.signDate, hours)
-}
-
-/**
- * 11点出仓：到件日（这里用 firstDsArriveDate 的日期部分近似）的下一个分拣工作日 11:00（当地时区）
- * 前是否已派件——复用官方"出仓派签达成分析"同一套 computeBefore11ThresholdMs/isBefore11Exit，
- * 不接假期日历覆盖表（那张表要按 regionCode 单独查，这里是单号核对口径，精度足够，不做这层接入）。
- */
-export function computeBefore11ExitMet(row: { deliveryTime?: string; firstDsArriveDate?: string }, tz: AusTz): 'Y' | 'N' | '' {
-  const arrivalDate = row.firstDsArriveDate?.trim().slice(0, 10)
-  if (!arrivalDate || !row.deliveryTime?.trim()) return ''
-  const thresholdMs = computeBefore11ThresholdMs(arrivalDate, tz)
-  return isBefore11Exit(row.deliveryTime, thresholdMs) ? 'Y' : 'N'
-}
-
-
-export type CachedWaybillRow = Record<string, string> & { dispatch24hMet: 'Y' | 'N' | '' }
+export type CachedWaybillRow = Record<string, string>
 
 /**
  * 按单个 waybillNo 缓存导出结果，不是按整次请求的号集缓存——同一轮对话里问 {A,B} 再追问 {A}，
@@ -318,24 +306,26 @@ async function computeAndCacheBatchRows(
     loadPriorityClientCodes(),
   ])
   const fallbackTz = resolveRegionTz(fallbackRegionCode)
-  const rowsWithMet: CachedWaybillRow[] = batchRows.map((row) => {
+  // 这里只做"取数 + 数据准备"，不做任何业务判定：
+  // - scanDate 是另一次 iMile 导出接口的产物（运单明细列里没有入站时间），模型拿不到，必须在这里补齐
+  // - xxxLocal 是时区换算，tz 要查"站点→州"映射，属于数据准备
+  // - clientCodeBrand 是按配置名单（编译期常量 + DB 优先客户表）给行打标，模型手里没有这份名单
+  // 达标/时效这类业务公式**不在这里算**，它们是 core/businessGlossary.ts 里的口径，由模型按口径现场写代码算
+  const preparedRows: CachedWaybillRow[] = batchRows.map((row) => {
     const tz = stationTzLookup.get(row.dispatchStation?.trim() ?? '') ?? fallbackTz
-    const scanDate = scanDateByWaybillNo.get(row.waybillNo?.trim() ?? '') ?? ''
     return {
       ...row,
-      scanDate,
-      dispatch24hMet: computeDispatch24hMet(row),
-      dispatch48hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 48),
-      dispatch72hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 72),
-      dispatch96hMet: compute2D3DMet({ scanDate, signDate: row.signDate }, 96),
-      before11ExitMet: computeBefore11ExitMet(row, tz),
+      scanDate: scanDateByWaybillNo.get(row.waybillNo?.trim() ?? '') ?? '',
       clientCodeBrand: classifyClientCodeBrand(row.clientCode, priorityClientCodes),
       deliveryTimeLocal: row.deliveryTime?.trim() ? localDateTimeInTz(iMileStrToMs(row.deliveryTime), tz) : '',
       signDateLocal: row.signDate?.trim() ? localDateTimeInTz(iMileStrToMs(row.signDate), tz) : '',
+      // 11点出仓口径要判断"还没派件是因为还没到截止时间、还是截止时间已经过了"，得知道这一单截止时间
+      // 对应的当地时区——跟 deliveryTimeLocal 用的是同一个 tz，这里顺手带出去，不用再重新查一遍
+      dispatchStationTz: tz,
     }
   })
-  await setCachedWaybillRows(fallbackRegionCode, rowsWithMet)
-  return rowsWithMet
+  await setCachedWaybillRows(fallbackRegionCode, preparedRows)
+  return preparedRows
 }
 
 async function fetchCenterWaybillRows(
@@ -430,30 +420,18 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
   description:
     '查询运单的详细信息，包括：当前派件司机、司机所属承运供应商；最新扫描/派件网点（可用来判断这个单' +
     '现在在哪个站点）；配送状态、完结状态、退件状态、拦截状态、NDR状态；下单/收件/派件/签收等时间线；' +
-    '问题件上报时间/类型/原因；按 clientCode 分出的平台归属（temu/shein/本地件/其他）；以及按「签收时间-派件时间<=24小时」判断24H是否达标、' +
-    '按「签收时间-入站时间<=N*24小时」判断 ND 时效是否达标（ND 通用公式：N=2/3/4 分别是2D/3D/4D，已经算好' +
-    'dispatch48hMet/dispatch72hMet/dispatch96hMet，注意24H和2D/3D/4D的起点字段不一样；N=5 及以上没有现成字段，' +
-    '用 scanDate/signDate 原始字段按同一公式调 analyze_dataset 自己统计）、' +
-    '按「派件时间是否在出仓日11点前」判断是否11点前出仓（这些都是' +
-    '单运单/小批量快速核对，不是大盘的正式结算数字，24H/ND 大盘统计请用 dispatch24h 能力）。' +
+    '问题件上报时间/类型/原因；按 clientCode 分出的平台归属（temu/shein/本地件/其他）；入站时间（scanDate）；' +
+    '以及派件/签收时间的两种时区版本（原始墨尔本时间，和已经换算成派件站点所在州的当地时间 deliveryTimeLocal/signDateLocal）。' +
+    '24H 派签、2D/3D/4D/ND 时效、11点前出仓这类达标口径**不在这里算成字段**：它们登记在业务术语与口径表里，' +
+    '取到明细之后调 analyze_dataset 并把 metricTerm 填成对应术语名，系统会按登记的口径算。' +
     '支持两种问法：1) 用户点名了具体运单号；2) 用户没给具体运单号、只给了时间范围/日期，会先按时间范围查' +
     '到件扫描记录拿到原始运单号，再查详情——这种按时间范围查的问法必须同时给出 stationCode（候选名单见本次调用的' +
     '参数 schema），到件扫描记录这个上游接口本身是按单个站点查的，不给站点就没法确定查哪个站点，不能只给时间范围。' +
     '返回的是原始数据集，字段多、问法开放，拿到结果后要用 analyze_dataset 对这批数据做具体提问才能回答用户的问题。',
   glossary: {
-    dispatch24hMet:
-      '本能力按「签收时间-派件时间<=24小时」这个简化口径逐单判断，和"24H派签达标率"大盘的结算口径不是一回事' +
-      '（大盘按到件日历区分固定截止/滚动窗口），仅供核对单个运单参考，不能当作正式对账数字；' +
-      '值为空（未知）通常是因为这个单还没签收或缺派件时间，不代表没达标',
-    dispatch48hMet: '2D：按「签收时间-入站时间(scanDate)<=48小时」判断，起点是入站时间不是派件时间，跟 dispatch24hMet 不是同一个起点字段，不要混用',
-    dispatch72hMet: '3D：口径同 dispatch48hMet，窗口是 72 小时',
-    dispatch96hMet: '4D：口径同 dispatch48hMet，窗口是 96 小时',
-    scanDate:
-      '入站时间，来自到件扫描记录；查不到对应记录时为空，此时 dispatch48hMet/dispatch72hMet/dispatch96hMet 也是空（未知，不代表未达标）。' +
-      'ND 时效通用公式是「签收时间(signDate)-入站时间(scanDate)<=N*24小时」，N=2/3/4 已有现成字段，N=5 及以上按同一公式自己算',
-    before11ExitMet:
-      '11点出仓：派件时间是否在到件日的下一个分拣工作日当地时间 11 点前，跟官方"出仓派签达成分析"同一套判定逻辑，' +
-      '但不接假期日历覆盖表，仅供单号核对，不能当作站点级官方出仓率',
+    scanDate: '入站时间，来自到件扫描记录；查不到对应记录时为空。以入站时间为起点的时效口径（2D/3D/4D/ND）都用它',
+    deliveryTimeLocal: '派件时间，已按派件网点所在州的时区从墨尔本时间换算成当地时间；判断"几点前/几点后"这类时钟问法要用它',
+    signDateLocal: '签收时间，同 deliveryTimeLocal，已换算成当地时间',
     clientCodeBrand: '按 clientCode 分出的平台归属：temu/shein/local（本地件）/other，已经按项目唯一的 clientCode 名单判断好',
     courierVendor: '当前负责派件的承运供应商名称',
     daName: '当前负责派件的司机姓名',
@@ -466,8 +444,39 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     ndrStatus: 'NDR状态原始值，如遇到不认识的值要如实转述，不要编造含义',
   },
   // 真实能拿到的全部字段（含件数/商家上传重量体积/收件总重量体积等计费字段）——判断这个能力支不支持某个问题，
-  // 要连这份清单一起看，不能只看上面 description 那段话举没举到那个词
-  availableFields: FIELD_DESCRIPTIONS,
+  // 要连这份清单一起看，不能只看上面 description 那段话举没举到那个词。
+  // 这里只给短标签，各字段的长口径说明随数据集结果返回（见 FIELD_NOTES）
+  availableFields: FIELD_LABELS,
+  claims: [
+    {
+      // 数据集里的站点字段都是"这条运单的属性"，不是站点全集，也不能拿来核对站点编码存不存在
+      field: 'dispatchStation',
+      type: 'station.code',
+      role: 'attribute',
+    },
+    {
+      field: 'waybillNo',
+      type: 'waybill.no',
+      role: 'key',
+    },
+    {
+      // 跟 supplierConfig 的 routeCode 同一个语义类型：按它能把运单归属到供应商，
+      // 这是"按供应商维度统计"不需要专门能力的前提
+      field: 'consigneeRouteCode',
+      type: 'route.code',
+      role: 'key',
+    },
+  ],
+  inputClaims: [
+    {
+      // 底层到件扫描接口按单个站点查，站点传错不报错、而是静默返回另一个站点的数据，
+      // 所以这个值必须来自 stationQuery 核对过的真实编码，不能由模型猜
+      param: 'stationCode',
+      type: 'station.code',
+      providedBy: ['stationQuery'],
+      mustComeFromAuthoritativeSource: true,
+    },
+  ],
 
   async loadCandidates(): Promise<Record<string, unknown>> {
     return {} // 站点不枚举候选名单，见 validateCenterWaybillQueryParams 顶部注释

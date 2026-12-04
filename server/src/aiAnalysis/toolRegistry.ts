@@ -1,5 +1,4 @@
 import { centerWaybillQueryCapability } from './centerWaybillQueryTool'
-import { dispatch24hCapability } from './dispatch24hTool'
 import { longTailCapability } from './longTailTool'
 import { stagnantWaybillCapability } from './stagnantWaybillTool'
 import { stationQueryCapability } from './stationQueryTool'
@@ -26,7 +25,6 @@ export async function getCapabilityById(id: string): Promise<CapabilityDefinitio
 // listCapabilities/getCapabilityById 的签名不变，调用方不用改一行。
 registerCapabilityProvider({
   listCapabilities: async () => [
-    dispatch24hCapability,
     centerWaybillQueryCapability,
     supplierConfigCapability,
     stagnantWaybillCapability,

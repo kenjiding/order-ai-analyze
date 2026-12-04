@@ -70,6 +70,17 @@ async function pollExport(imileToken: string, job: ExportJob, onProgress?: (prog
   return outFilePath
 }
 
+/** 当前站点最近一次到件缓存的地图结果；只读，不触发导出。 */
+export async function fetchLatestCachedVendorRegionMap(): Promise<{
+  dataDate: string | null
+  result: VendorRegionMapResult | null
+}> {
+  const res = await backendFetch('/api/vendor-region-map/latest-cached')
+  const text = await res.text()
+  if (!res.ok) throw new Error(await readHttpError(res, text))
+  return JSON.parse(text) as { dataDate: string | null; result: VendorRegionMapResult | null }
+}
+
 export async function fetchVendorRegionMap(
   payload: { imileToken: string; startDate: string; endDate: string },
   onProgress?: (progress: ExportProgress) => void,

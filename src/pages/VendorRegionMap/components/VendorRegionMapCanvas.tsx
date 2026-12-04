@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp, Columns3, Compass, Radar, Route, Tag, Warehouse, Waypoints } from 'lucide-react'
+import { ChevronDown, ChevronUp, Columns3, Compass, Radar, Route, Search, Tag, Warehouse, Waypoints } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '../../../i18n'
+import { showToast } from '../../../utils/toast'
 import { VendorRegionMapLoading } from './VendorRegionMapLoading'
 import maplibregl from 'maplibre-gl/dist/maplibre-gl-csp'
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-csp-worker.js?url'
@@ -301,6 +302,7 @@ export function VendorRegionMapCanvas({
   // 账号所属州决定地图落点；地图只在挂载时创建一次，州在会话内不会变
   const regionCode = useAuthStore((s) => s.user?.regionCode ?? null)
   const regionCenter = useMemo(() => resolveRegionMapCenter(regionCode), [regionCode])
+  const [routeQuery, setRouteQuery] = useState('')
   const [ringsVisible, setRingsVisible] = useState(true)
   const [columnsVisible, setColumnsVisible] = useState(true)
   const [routeCodesVisible, setRouteCodesVisible] = useState(true)
@@ -845,6 +847,17 @@ export function VendorRegionMapCanvas({
     if (layersReadyRef.current) applyWarehouse()
   }, [warehousePoint, stations])
 
+  // 打开页、尚未按票量 fit 之前：相机跟账号所属州走。有大区主仓用主仓，否则用州府中心。
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || hasFittedOnceRef.current || data) return
+    if (warehousePoint) {
+      map.jumpTo({ center: [warehousePoint.lng, warehousePoint.lat], zoom: ADELAIDE_MAP_ZOOM })
+      return
+    }
+    map.jumpTo({ center: [regionCenter.lng, regionCenter.lat], zoom: ADELAIDE_MAP_ZOOM })
+  }, [data, regionCenter.lat, regionCenter.lng, warehousePoint])
+
   useEffect(() => {
     const map = mapRef.current
     if (!map?.getLayer(WAREHOUSE_RINGS_LAYER)) return
@@ -930,9 +943,57 @@ export function VendorRegionMapCanvas({
   const hasData = Boolean(data && data.cells.length > 0)
   const allHidden = hasData && visibleCells.length === 0
 
+  const locateRouteCode = () => {
+    const needle = routeQuery.trim().toUpperCase()
+    if (!needle) return
+    const map = mapRef.current
+    if (!map) return
+
+    let best: { lng: number; lat: number; count: number } | null = null
+    for (const route of data?.routes ?? []) {
+      if (route.routeCode.trim().toUpperCase() !== needle) continue
+      const lng = route.lng ?? zipCenterByCode.get(route.zipCode)?.[0]
+      const lat = route.lat ?? zipCenterByCode.get(route.zipCode)?.[1]
+      if (lng == null || lat == null) continue
+      if (!best || route.count > best.count) best = { lng, lat, count: route.count }
+    }
+    if (!best) {
+      showToast(t('routeSearchNotFound', { code: needle }), 'warning')
+      return
+    }
+    setRouteCodesVisible(true)
+    setTopDown(false)
+    map.easeTo({
+      center: [best.lng, best.lat],
+      zoom: Math.max(map.getZoom(), 13),
+      pitch: DEFAULT_PITCH,
+      bearing: DEFAULT_BEARING,
+      duration: 700,
+    })
+  }
+
   return (
     <div ref={shellRef} className="vrm-map-shell">
       <div ref={containerRef} className="vrm-map-canvas" />
+
+      <form
+        className="vrm-route-search vrm-glass"
+        onSubmit={(event) => {
+          event.preventDefault()
+          locateRouteCode()
+        }}
+      >
+        <Search className="h-4 w-4 shrink-0 text-slate-400" aria-hidden />
+        <input
+          className="vrm-route-search__input"
+          value={routeQuery}
+          onChange={(event) => setRouteQuery(event.target.value)}
+          placeholder={t('routeSearchPlaceholder')}
+          aria-label={t('routeSearchPlaceholder')}
+          autoComplete="off"
+          spellCheck={false}
+        />
+      </form>
 
       <div className="vrm-map-tools vrm-glass">
         <button

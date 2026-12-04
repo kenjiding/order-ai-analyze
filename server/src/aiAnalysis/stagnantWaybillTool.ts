@@ -57,6 +57,10 @@ export const stagnantWaybillCapability: CapabilityDefinition = {
   // 上游 daWaybillInventory 接口原始返回没有固定 schema（StagnantWaybillRow 开了 [key: string]: unknown 的口子），
   // 这里只写了当初用到的 7 个字段，真实数据可能还带别的列——不能当成字段穷举
   availableFieldsMayBeIncomplete: true,
+  claims: [{ field: 'waybillNo', type: 'waybill.no', role: 'key' }],
+  inputClaims: [
+    { param: 'stationCode', type: 'station.code', providedBy: ['stationQuery'], mustComeFromAuthoritativeSource: true },
+  ],
 
   async loadCandidates(): Promise<Record<string, unknown>> {
     return {} // 站点不枚举候选名单，见 validateStagnantWaybillParams 顶部注释

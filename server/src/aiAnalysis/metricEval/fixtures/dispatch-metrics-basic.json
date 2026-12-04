@@ -1,0 +1,233 @@
+{
+  "id": "dispatch-metrics-basic",
+  "capturedAt": "2026-12-03",
+  "note": "覆盖：周一~周四滚动窗口 / 周五·周六·周日到件跨周末到下周一 / 空值两态（EV006/EV007 是「起点有、终点一直没发生、且截止时间早就过了」→ 真未达标，不是判定不了；EV008 是「连起点都没有」→ 真判定不了） / 跨州时区对照（EV004 的 SA 站点与 EV005 的 VIC 站点是同一个墨尔本时刻，达标结论相反） / 48 小时边界两侧各一单。黄金标准按 core/businessGlossary.ts 当前的 computeTimeWindowMet/computeBefore11ExitMet 语义算出（2026-12 改过一次：以前把「终点一直没发生」无条件当判定不了，导致真实场景里「未达标」长期显示 0——改成按「现在是否已经超过截止时间」区分「还在等」和「真没达标」）。",
+  "fieldDescriptions": {
+    "waybillNo": "运单号",
+    "firstDsArriveDate": "DS首次到件时间",
+    "scanDate": "入站时间（到件扫描时间）",
+    "deliveryTime": "派件时间（墨尔本本地时间）",
+    "deliveryTimeLocal": "派件时间（派件站点所在州的当地时间）",
+    "signDate": "签收时间（墨尔本本地时间）",
+    "signDateLocal": "签收时间（签收站点所在州的当地时间）",
+    "lastProblemDate": "最新问题件上报时间",
+    "dispatchStation": "派件网点",
+    "clientCode": "商家编号"
+  },
+  "rows": [
+    {
+      "waybillNo": "EV001",
+      "firstDsArriveDate": "2025-01-06 08:00:00",
+      "scanDate": "2025-01-06 08:00:00",
+      "deliveryTime": "2025-01-07 09:00:00",
+      "deliveryTimeLocal": "2025-01-07 08:30",
+      "signDate": "2025-01-07 15:00:00",
+      "signDateLocal": "2025-01-07 14:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C001"
+    },
+    {
+      "waybillNo": "EV002",
+      "firstDsArriveDate": "2025-01-06 08:00:00",
+      "scanDate": "2025-01-06 08:00:00",
+      "deliveryTime": "2025-01-07 12:00:00",
+      "deliveryTimeLocal": "2025-01-07 11:30",
+      "signDate": "2025-01-08 20:00:00",
+      "signDateLocal": "2025-01-08 19:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C001"
+    },
+    {
+      "waybillNo": "EV003",
+      "firstDsArriveDate": "2025-01-10 08:00:00",
+      "scanDate": "2025-01-10 08:00:00",
+      "deliveryTime": "2025-01-13 10:00:00",
+      "deliveryTimeLocal": "2025-01-13 09:30",
+      "signDate": "2025-01-13 18:00:00",
+      "signDateLocal": "2025-01-13 17:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C002"
+    },
+    {
+      "waybillNo": "EV004",
+      "firstDsArriveDate": "2025-01-11 08:00:00",
+      "scanDate": "2025-01-11 08:00:00",
+      "deliveryTime": "2025-01-13 11:20:00",
+      "deliveryTimeLocal": "2025-01-13 10:50",
+      "signDate": "2025-01-14 09:00:00",
+      "signDateLocal": "2025-01-14 08:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C002"
+    },
+    {
+      "waybillNo": "EV005",
+      "firstDsArriveDate": "2025-01-12 08:00:00",
+      "scanDate": "2025-01-12 08:00:00",
+      "deliveryTime": "2025-01-13 11:20:00",
+      "deliveryTimeLocal": "2025-01-13 11:20",
+      "signDate": "2025-01-13 20:00:00",
+      "signDateLocal": "2025-01-13 20:00",
+      "lastProblemDate": "",
+      "dispatchStation": "MEL-der",
+      "clientCode": "C003"
+    },
+    {
+      "waybillNo": "EV006",
+      "firstDsArriveDate": "2025-01-07 08:00:00",
+      "scanDate": "2025-01-07 08:00:00",
+      "deliveryTime": "2025-01-08 09:00:00",
+      "deliveryTimeLocal": "2025-01-08 08:30",
+      "signDate": "",
+      "signDateLocal": "",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C001"
+    },
+    {
+      "waybillNo": "EV007",
+      "firstDsArriveDate": "2025-01-07 08:00:00",
+      "scanDate": "2025-01-07 08:00:00",
+      "deliveryTime": "",
+      "deliveryTimeLocal": "",
+      "signDate": "",
+      "signDateLocal": "",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C001"
+    },
+    {
+      "waybillNo": "EV008",
+      "firstDsArriveDate": "",
+      "scanDate": "",
+      "deliveryTime": "2025-01-08 09:00:00",
+      "deliveryTimeLocal": "2025-01-08 08:30",
+      "signDate": "2025-01-08 14:00:00",
+      "signDateLocal": "2025-01-08 13:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C001"
+    },
+    {
+      "waybillNo": "EV009",
+      "firstDsArriveDate": "2025-01-08 08:00:00",
+      "scanDate": "2025-01-08 08:00:00",
+      "deliveryTime": "2025-01-09 10:00:00",
+      "deliveryTimeLocal": "2025-01-09 09:30",
+      "signDate": "2025-01-10 09:00:00",
+      "signDateLocal": "2025-01-10 08:30",
+      "lastProblemDate": "2025-01-09 15:00:00",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C002"
+    },
+    {
+      "waybillNo": "EV010",
+      "firstDsArriveDate": "2025-01-09 08:00:00",
+      "scanDate": "2025-01-09 08:00:00",
+      "deliveryTime": "2025-01-10 10:00:00",
+      "deliveryTimeLocal": "2025-01-10 09:30",
+      "signDate": "2025-01-11 07:00:00",
+      "signDateLocal": "2025-01-11 06:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C003"
+    },
+    {
+      "waybillNo": "EV011",
+      "firstDsArriveDate": "2025-01-06 08:00:00",
+      "scanDate": "2025-01-06 08:00:00",
+      "deliveryTime": "2025-01-07 09:00:00",
+      "deliveryTimeLocal": "2025-01-07 08:30",
+      "signDate": "2025-01-13 09:00:00",
+      "signDateLocal": "2025-01-13 08:30",
+      "lastProblemDate": "",
+      "dispatchStation": "ADL-ken",
+      "clientCode": "C003"
+    }
+  ],
+  "expected": {
+    "24H派签": {
+      "met": 7,
+      "unmet": 3,
+      "total": 10,
+      "unknown": 1,
+      "rate": 0.7,
+      "perRow": {
+        "EV001": "Y",
+        "EV002": "N",
+        "EV003": "Y",
+        "EV004": "Y",
+        "EV005": "Y",
+        "EV006": "N",
+        "EV007": "",
+        "EV008": "Y",
+        "EV009": "Y",
+        "EV010": "Y",
+        "EV011": "N"
+      }
+    },
+    "11点出仓": {
+      "met": 7,
+      "unmet": 3,
+      "total": 10,
+      "unknown": 1,
+      "rate": 0.7,
+      "perRow": {
+        "EV001": "Y",
+        "EV002": "N",
+        "EV003": "Y",
+        "EV004": "Y",
+        "EV005": "N",
+        "EV006": "Y",
+        "EV007": "N",
+        "EV008": "",
+        "EV009": "Y",
+        "EV010": "Y",
+        "EV011": "Y"
+      }
+    },
+    "2D": {
+      "met": 3,
+      "unmet": 7,
+      "total": 10,
+      "unknown": 1,
+      "rate": 0.3,
+      "perRow": {
+        "EV001": "Y",
+        "EV002": "N",
+        "EV003": "N",
+        "EV004": "N",
+        "EV005": "Y",
+        "EV006": "N",
+        "EV007": "N",
+        "EV008": "",
+        "EV009": "N",
+        "EV010": "Y",
+        "EV011": "N"
+      }
+    },
+    "ND（5D及以上）": {
+      "met": 7,
+      "unmet": 3,
+      "total": 10,
+      "unknown": 1,
+      "rate": 0.7,
+      "perRow": {
+        "EV001": "Y",
+        "EV002": "Y",
+        "EV003": "Y",
+        "EV004": "Y",
+        "EV005": "Y",
+        "EV006": "N",
+        "EV007": "N",
+        "EV008": "",
+        "EV009": "Y",
+        "EV010": "Y",
+        "EV011": "N"
+      }
+    }
+  }
+}

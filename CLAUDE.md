@@ -31,4 +31,6 @@
 
 - **Page content i18n is opt-in**: the mandatory menu i18n above only covers the sidebar entry and permission label. For a page's own content (labels, table columns, button text, etc.), do NOT add i18n unless the user explicitly asks for that page to support multiple languages. Default to hardcoded Chinese text in new/changed pages.
 
+- **AI 分析 agent（mandatory）**: agent 跟运营系统是分开的两件东西——**不要把运营系统封装的业务逻辑搬进 `server/src/aiAnalysis/`**（通用接口/基础函数可以复用）。新增东西先分清是哪一类：新**数据来源** → 加取数能力（只改它自己那个文件 + `toolRegistry.ts` + `routingEval.ts` 用例，不往 `core/orchestrator.ts` 的全局规则加能力专属 prose；跨能力知识用 `claims`/`inputClaims` 声明；`availableFields` 只放一行短标签）；新**业务指标/判定规则** → 往 `core/businessGlossary.ts` 的口径登记表加一条（`rule`/`fields`/`denominator`/`unknown` 四项必填）+ 往 `metricEval/fixtures/` 补黄金标准，**不要加能力、也不要加算好的字段**。某条指标必须精确时给那条口径填 `compute?`/`verify?`，不是新建能力。完整流程：`AGENTS.md` §AI 分析 agent 的两条接入路径。
+
 - **调试/验证脚本用后即删（mandatory）**：为排查问题、验证假设临时写的脚本（例如 `server/src/tmp-*.ts` 这类对比真实数据、调用 iMile/Janus 接口核实字段的脚本），跑完拿到结论后必须立即删除，不得留在仓库里，也不能提交。每次这类调试结束前，用 `git status` 核对一遍，确认没有遗留的临时文件。

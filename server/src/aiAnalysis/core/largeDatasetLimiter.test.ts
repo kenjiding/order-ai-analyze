@@ -6,13 +6,14 @@ import {
   releaseLargeDatasetSlot,
 } from './largeDatasetLimiter'
 
-test('isLargeDatasetCapability：命中名单内的五个能力，supplierConfig 不在名单内', () => {
+test('isLargeDatasetCapability：命中名单内的四个取数能力，supplierConfig 不在名单内', () => {
   assert.equal(isLargeDatasetCapability('centerWaybillQuery'), true)
   assert.equal(isLargeDatasetCapability('longTailOrders'), true)
   assert.equal(isLargeDatasetCapability('stagnantWaybill'), true)
   assert.equal(isLargeDatasetCapability('stationQuery'), true)
-  assert.equal(isLargeDatasetCapability('dispatch24h'), true)
   assert.equal(isLargeDatasetCapability('supplierConfig'), false)
+  // dispatch24h 能力已退役（业务口径不再枚举成能力），名单里也跟着去掉了
+  assert.equal(isLargeDatasetCapability('dispatch24h'), false)
 })
 
 test('并发上限：超过上限的 acquire 会排队，直到有名额释放才resolve', async () => {

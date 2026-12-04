@@ -32,6 +32,8 @@
   "loadingFetchProgress": "Downloading arrival sheet {{outCount}} / {{totalCount}}. Waited {{seconds}}",
   "reset3d": "Reset 3D view",
   "locateWarehouse": "Locate warehouse",
+  "routeSearchPlaceholder": "Search route code, Enter to locate",
+  "routeSearchNotFound": "Route code {{code}} not on this map",
   "topDownView": "Top-down view",
   "distanceRings": "Distance rings",
   "toggleColumns": "Columns",

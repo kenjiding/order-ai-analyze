@@ -8,6 +8,7 @@ import {
   enumerateDates,
   loadInboundScanCacheDays,
   loadInboundScanExportRecords,
+  loadLatestInboundScanCacheDate,
 } from '../imile/inboundScanCache'
 import { loadPriceBook } from '../regionPackagePrices'
 import { LEGACY_GLOBAL_SUPPLIER_REGION_CODE, listSupplierPushConfigs } from '../supplierPushConfigs'
@@ -186,6 +187,32 @@ async function renderTrend(input: {
     endDate: input.endDate,
   })
 }
+
+/** 当前 hubcode 站点最近一次到件缓存日的地图结果；只读缓存，不触发导出。 */
+vendorRegionMapRouter.get('/latest-cached', async (req: Request, res: Response) => {
+  try {
+    const stationCode = resolveInboundExportStationCode()
+    const dataDate = await loadLatestInboundScanCacheDate(stationCode)
+    if (!dataDate) {
+      res.json({ dataDate: null, result: null })
+      return
+    }
+    const records = await loadInboundScanExportRecords(stationCode, [dataDate])
+    if (!records) {
+      res.json({ dataDate: null, result: null })
+      return
+    }
+    const result = await renderVendorRegionMap({
+      records,
+      regionCode: resolveRegionCode(req as AuthenticatedRequest),
+      startDate: dataDate,
+      endDate: dataDate,
+    })
+    res.json({ dataDate, result })
+  } catch (error) {
+    res.status(500).json({ error: (error as Error).message || '读取最近到件缓存失败' })
+  }
+})
 
 vendorRegionMapRouter.post('/aggregate', async (req: Request, res: Response) => {
   try {
