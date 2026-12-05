@@ -108,6 +108,85 @@ test('调用 analyze_dataset 的 metricTerm 是空白串 → 当没填，不要�
   assert.equal(result.action === 'analyze_dataset' && result.metricTerm, undefined)
 })
 
+test('调用 join_datasets → join_datasets，带上两边的 datasetId/key 字段', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [
+      {
+        id: 'c1',
+        type: 'function',
+        function: {
+          name: 'join_datasets',
+          arguments: JSON.stringify({
+            leftDatasetId: 'd1',
+            leftKeyFields: ['routeCode'],
+            rightDatasetId: 'd2',
+            rightKeyFields: ['consigneeRouteCode'],
+          }),
+        },
+      },
+    ],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.deepEqual(result, {
+    action: 'join_datasets',
+    toolCallId: 'c1',
+    leftDatasetId: 'd1',
+    leftKeyFields: ['routeCode'],
+    rightDatasetId: 'd2',
+    rightKeyFields: ['consigneeRouteCode'],
+    joinType: 'left',
+  })
+})
+
+test('调用 join_datasets 带 joinType=inner → 原样带出；非法值回退成 left', () => {
+  const inner: OrchestratorModelMessage = {
+    tool_calls: [
+      {
+        id: 'c1',
+        type: 'function',
+        function: {
+          name: 'join_datasets',
+          arguments: JSON.stringify({ leftDatasetId: 'd1', leftKeyFields: ['a'], rightDatasetId: 'd2', rightKeyFields: ['b'], joinType: 'inner' }),
+        },
+      },
+    ],
+  }
+  const innerResult = resolveOrchestratorDecision(inner, capabilityIds)
+  assert.equal(innerResult.action === 'join_datasets' && innerResult.joinType, 'inner')
+
+  const bogus: OrchestratorModelMessage = {
+    tool_calls: [
+      {
+        id: 'c1',
+        type: 'function',
+        function: {
+          name: 'join_datasets',
+          arguments: JSON.stringify({ leftDatasetId: 'd1', leftKeyFields: ['a'], rightDatasetId: 'd2', rightKeyFields: ['b'], joinType: 'full-outer' }),
+        },
+      },
+    ],
+  }
+  const bogusResult = resolveOrchestratorDecision(bogus, capabilityIds)
+  assert.equal(bogusResult.action === 'join_datasets' && bogusResult.joinType, 'left')
+})
+
+test('调用 join_datasets 的 keyFields 混入非字符串/空白项 → 过滤掉', () => {
+  const message: OrchestratorModelMessage = {
+    tool_calls: [
+      {
+        id: 'c1',
+        type: 'function',
+        function: {
+          name: 'join_datasets',
+          arguments: JSON.stringify({ leftDatasetId: 'd1', leftKeyFields: ['a', '', 42, 'b'], rightDatasetId: 'd2', rightKeyFields: ['c'] }),
+        },
+      },
+    ],
+  }
+  const result = resolveOrchestratorDecision(message, capabilityIds)
+  assert.equal(result.action === 'join_datasets' && JSON.stringify(result.leftKeyFields), JSON.stringify(['a', 'b']))
+})
+
 test('调用 finish_answer → finish_answer', () => {
   const message: OrchestratorModelMessage = { tool_calls: [{ id: 'c1', type: 'function', function: { name: 'finish_answer', arguments: '{}' } }] }
   assert.deepEqual(resolveOrchestratorDecision(message, capabilityIds), { action: 'finish_answer', toolCallId: 'c1' })

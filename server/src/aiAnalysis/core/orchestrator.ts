@@ -16,6 +16,8 @@ import {
   describeDataset,
   fillMissingFieldDescriptions,
   getDatasetColumn,
+  getDatasetFieldDescriptions,
+  getDatasetRows,
   hydrateDatasets,
   registerDataset,
   registerMultiSheetDataset,
@@ -26,6 +28,7 @@ import { extractRowsLabels, generateVisualization, pickChartableRows, toStringRo
 import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
 import type { AiExportFile } from '../../../../shared/aiAnalysis/exportFile'
 import { resolveDatasetColumnRefs } from './datasetColumnRef'
+import { isJoinError, joinDatasetsByKey, type JoinType } from './joinDatasets'
 import { buildFieldIndex, findCapabilitiesForField } from './fieldIndex'
 import { acquireLargeDatasetSlot, isLargeDatasetCapability, releaseLargeDatasetSlot } from './largeDatasetLimiter'
 import { buildCapabilityTool } from './schemaBuilder'
@@ -112,6 +115,7 @@ export type AgentRunArtifact =
   | { status: 'paused'; summary: string; collected: CollectedCapabilityResult[] }
 
 const ANALYZE_DATASET_FN = 'analyze_dataset'
+const JOIN_DATASETS_FN = 'join_datasets'
 const EXPORT_DATASET_FN = 'export_dataset'
 const FINISH_ANSWER_FN = 'finish_answer'
 const ASK_USER_FN = 'ask_user'
@@ -142,6 +146,46 @@ const ANALYZE_DATASET_TOOL: ChatCompletionTool = {
         },
       },
       required: ['datasetId', 'question'],
+    },
+  },
+}
+
+const JOIN_DATASETS_TOOL: ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: JOIN_DATASETS_FN,
+    description:
+      '把两个已经拿到的数据集（分别来自不同能力调用，或者 analyze_dataset 的分析结果）按某个共同字段的值精确匹配合并成一份' +
+      '新数据集——比如要把供应商配置（是否配置推送）和这些供应商名下运单算出的某个指标放在一起统计时用这个。只做"值完全相等"' +
+      '的精确匹配（两边各自去掉首尾空格后比较），不做模糊匹配；只有两个数据集的字段在字段说明里写明"跟XX字段是同一个东西"、' +
+      '或者明显是同一种标识（同一种编码/单号）才能这样合并，不要凭字面相似就猜两个字段能对齐——猜错了合并出来的数据就是错的。' +
+      '如果两边字段的取值写法本来就不统一（一边全称一边简称、大小写不一致），先用 analyze_dataset 在某一边数据集上把值改成跟' +
+      '另一边一致的写法、登记成新数据集，再拿新数据集来 join。',
+    parameters: {
+      type: 'object',
+      properties: {
+        leftDatasetId: {
+          type: 'string',
+          description: '左边数据集的 datasetId，以它为主——joinType 为 left 时，左边没匹配到右边的行也会保留',
+        },
+        leftKeyFields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '左边用来匹配的字段名，可以传多个表示联合 key；按顺序跟 rightKeyFields 一一对应',
+        },
+        rightDatasetId: { type: 'string', description: '右边数据集的 datasetId' },
+        rightKeyFields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '右边用来匹配的字段名，数量必须跟 leftKeyFields 一致，按位置两两对应',
+        },
+        joinType: {
+          type: 'string',
+          enum: ['left', 'inner'],
+          description: '不填默认 left：保留左边全部行，右边没匹配到的字段留空；inner：只保留两边都匹配到的行。不确定就用默认的 left，避免数据被悄悄丢掉',
+        },
+      },
+      required: ['leftDatasetId', 'leftKeyFields', 'rightDatasetId', 'rightKeyFields'],
     },
   },
 }
@@ -243,6 +287,7 @@ export async function buildOrchestratorToolSchemas(
   return [
     ...(await Promise.all(capabilities.map(async (c) => buildCapabilityTool(c, await loadCandidates(c))))),
     ANALYZE_DATASET_TOOL,
+    JOIN_DATASETS_TOOL,
     EXPORT_DATASET_TOOL,
     FINISH_ANSWER_TOOL,
     ASK_USER_TOOL,
@@ -263,6 +308,15 @@ export type OrchestratorModelMessage = {
 export type OrchestratorDecision =
   | { action: 'call_capability'; toolCallId: string; capabilityId: string; rawArgs: unknown }
   | { action: 'analyze_dataset'; toolCallId: string; datasetId: string; question: string; metricTerm?: string }
+  | {
+      action: 'join_datasets'
+      toolCallId: string
+      leftDatasetId: string
+      leftKeyFields: string[]
+      rightDatasetId: string
+      rightKeyFields: string[]
+      joinType: JoinType
+    }
   | { action: 'export_dataset'; toolCallId: string; datasetId: string; label: string; filterField?: string; filterValue?: string }
   | { action: 'finish_answer'; toolCallId: string }
   | { action: 'ask_user'; toolCallId: string; question: string }
@@ -340,6 +394,19 @@ export function resolveOrchestratorDecision(
       datasetId: typeof args.datasetId === 'string' ? args.datasetId : '',
       question: typeof args.question === 'string' ? args.question : '',
       metricTerm: typeof args.metricTerm === 'string' && args.metricTerm.trim() ? args.metricTerm.trim() : undefined,
+    }
+  }
+  if (fn.name === JOIN_DATASETS_FN) {
+    const toStringArray = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+    return {
+      action: 'join_datasets',
+      toolCallId: toolCall.id,
+      leftDatasetId: typeof args.leftDatasetId === 'string' ? args.leftDatasetId : '',
+      leftKeyFields: toStringArray(args.leftKeyFields),
+      rightDatasetId: typeof args.rightDatasetId === 'string' ? args.rightDatasetId : '',
+      rightKeyFields: toStringArray(args.rightKeyFields),
+      joinType: args.joinType === 'inner' ? 'inner' : 'left',
     }
   }
   if (fn.name === EXPORT_DATASET_FN) {
@@ -457,8 +524,15 @@ export const ORCHESTRATOR_RULES: readonly string[] = [
       '所有中间指标和最终的合并/加权计算一次性写进生成的代码里算完——不能先分别调用几次 analyze_dataset 各自算出一个' +
       '独立结果，再在最终答案文本里自己把这几个数字口算合并：这样算出来的数字不受代码执行校验，容易算错，而且后面' +
       '自动配图只会挑中其中某一次调用的结果当数据源，跟你文本里口算出的数字对不上（已经在实际问答里出现过这个问题：' +
-      '文本说的"综合得分"其实是最后一次调用那一个指标本身的数字）。如果这几个指标分别来自不同的数据集、确实没法在' +
-      '一次 analyze_dataset 里合并，如实告诉用户"以下是各项分别的结果，暂不支持合成一个数字"，不能自己心算拼一个出来。',
+      '文本说的"综合得分"其实是最后一次调用那一个指标本身的数字）。如果这几个指标分别来自不同的数据集，先按规则 14 用' +
+      'join_datasets 把它们合并成一份数据集，再对合并结果调用一次 analyze_dataset 把加权/合并计算一次性算完；只有两边' +
+      '确实找不到共同字段可以对齐时，才如实告诉用户"以下是各项分别的结果，暂不支持合成一个数字"，不能自己心算拼一个出来。',
+    '14) 要对比/合并两个不同能力分别拿到的数据集的字段（比如供应商配置的某个属性 + 这些供应商名下运单算出的某个指标），' +
+      '且两边有共同的标识字段（字段说明里写了"跟XX字段是同一个东西"，或者看着是同一种编码/单号）时，调用 join_datasets' +
+      '按这个共同字段精确合并成一份新数据集，再对合并后的新 datasetId 调用 analyze_dataset——不要自己把两份数据的内容' +
+      '抄在文本里对照着算，那样既抄不全也容易对错行。join_datasets 只做"值完全相等"的精确匹配：如果两边的值写法本来就' +
+      '不统一（全称/简称、大小写、多余空格），先用 analyze_dataset 在某一边的数据集上把值改成跟另一边一致的写法、登记成' +
+      '新数据集，再拿新数据集去 join；返回结果里的未匹配数量要看一下，异常高大概率是 key 字段选错了。',
 ]
 
 function buildUnsupportedMessage(reason: string, capabilities: CapabilityDefinition[]): string {
@@ -707,6 +781,83 @@ export async function runAgentOrchestrator(
         ? { ok: true, result: analyzed.result, ...(hints.length ? { hint: hints.join(' ') } : {}) }
         : { ok: false, error: analyzed.error }
       conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: wrapUntrustedData(toolResultContent) })
+      continue
+    }
+
+    if (decision.action === 'join_datasets') {
+      const joinSignature =
+        `join_datasets::${decision.leftDatasetId}::${decision.leftKeyFields.join(',')}::` +
+        `${decision.rightDatasetId}::${decision.rightKeyFields.join(',')}::${decision.joinType}`
+      if (calledSignatures.has(joinSignature)) {
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: DUPLICATE_CALL_MESSAGE }) })
+        continue
+      }
+      calledSignatures.add(joinSignature)
+      await emit('正在合并两份数据集…')
+      const leftRows = getDatasetRows(decision.leftDatasetId)
+      const leftFieldDescriptions = getDatasetFieldDescriptions(decision.leftDatasetId)
+      const rightRows = getDatasetRows(decision.rightDatasetId)
+      const rightFieldDescriptions = getDatasetFieldDescriptions(decision.rightDatasetId)
+      if (!leftRows || !leftFieldDescriptions || !rightRows || !rightFieldDescriptions) {
+        const missing = [
+          !leftRows || !leftFieldDescriptions ? `leftDatasetId=${decision.leftDatasetId}` : undefined,
+          !rightRows || !rightFieldDescriptions ? `rightDatasetId=${decision.rightDatasetId}` : undefined,
+        ].filter((m): m is string => Boolean(m))
+        conversation.push({
+          role: 'tool',
+          tool_call_id: decision.toolCallId,
+          content: JSON.stringify({ error: `数据集已过期或不存在（${missing.join('、')}），请先重新调用对应的数据源获取数据` }),
+        })
+        continue
+      }
+      const joined = joinDatasetsByKey(
+        { rows: leftRows, fieldDescriptions: leftFieldDescriptions },
+        decision.leftKeyFields,
+        { rows: rightRows, fieldDescriptions: rightFieldDescriptions },
+        decision.rightKeyFields,
+        decision.joinType,
+      )
+      if (isJoinError(joined)) {
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: joined.error }) })
+        continue
+      }
+      const joinedDatasetId = registerDataset(joined.rows, joined.fieldDescriptions)
+      const renameNote = Object.keys(joined.renamedRightFields).length
+        ? `右边以下字段跟左边同名，已改名避免覆盖：${Object.entries(joined.renamedRightFields)
+            .map(([from, to]) => `${from}→${to}`)
+            .join('、')}。`
+        : ''
+      // 未匹配数量必须让模型看到（规则 12 失败要可见）：匹配率低往往说明 key 字段选错了，不是真的没有对应数据
+      const unmatchedNote =
+        joined.leftUnmatchedCount === 0 && joined.rightUnmatchedCount === 0
+          ? ''
+          : `左边有 ${joined.leftUnmatchedCount} 行没匹配到右边，右边有 ${joined.rightUnmatchedCount} 行没被任何左边行匹配到——` +
+            '如果这个数量看起来不正常地高，大概率是 key 字段选错了或者两边值的写法不一致，不是真的没有对应数据。'
+      collected.push({
+        capabilityId: 'joinDatasets',
+        glossary: {},
+        result: {
+          kind: 'content',
+          content: JSON.stringify({ matchedPairCount: joined.matchedPairCount, rowCount: joined.rows.length }),
+          caveats: [renameNote, unmatchedNote].filter(Boolean),
+        },
+        datasetId: joinedDatasetId,
+        fields: Object.keys(joined.fieldDescriptions),
+        computedBy: 'fn', // join 本身是确定性代码算的，不是模型写的，跟 call_capability 的取数结果同一个标注
+      })
+      conversation.push({
+        role: 'tool',
+        tool_call_id: decision.toolCallId,
+        content: wrapUntrustedData({
+          ok: true,
+          datasetId: joinedDatasetId,
+          rowCount: joined.rows.length,
+          matchedPairCount: joined.matchedPairCount,
+          leftUnmatchedCount: joined.leftUnmatchedCount,
+          rightUnmatchedCount: joined.rightUnmatchedCount,
+          hint: `合并结果已登记为新数据集 datasetId=${joinedDatasetId}，对这个 datasetId 调用 analyze_dataset 做后续统计。${renameNote}${unmatchedNote}`,
+        }),
+      })
       continue
     }
 
