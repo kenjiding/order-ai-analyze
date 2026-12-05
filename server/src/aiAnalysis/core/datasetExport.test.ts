@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { after, before } from 'node:test'
-import { registerDataset } from './datasetAnalyzer'
+import ExcelJS from 'exceljs'
+import { registerDataset, registerMultiSheetDataset } from './datasetAnalyzer'
 import { exportDatasetToFile, getExportDir, purgeOldAiExportFiles, resolveExportTicket } from './datasetExport'
 
 let exportDir: string
@@ -82,6 +83,51 @@ test('exportDatasetToFile：筛选后没有匹配记录，明确报错，不生�
 test('exportDatasetToFile：数据集不存在/过期，返回明确错误', async () => {
   const result = await exportDatasetToFile({ datasetId: 'not-a-real-id', regionCode: 'NSW', label: '导出' })
   assert.equal(result.ok, false)
+})
+
+test('exportDatasetToFile：数据集是按 sheets 契约登记的多表结果，导出成带对应多个 sheet 的 xlsx，每张表各自的表头用各自的字段说明', async () => {
+  const datasetId = registerMultiSheetDataset([
+    { name: 'AUS| 店铺关门', rows: [{ waybillNo: 'A1' }, { waybillNo: 'A2' }], fieldDescriptions: { waybillNo: '运单号' } },
+    { name: '没有联系上', rows: [{ waybillNo: 'B1' }], fieldDescriptions: { waybillNo: '运单号' } },
+  ])
+  const result = await exportDatasetToFile({ datasetId, regionCode: 'NSW', label: '按问题件原因分sheet' })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.exportFile.filename, '按问题件原因分sheet.xlsx')
+  assert.equal(result.exportFile.rowCount, 3)
+
+  const ticket = await resolveExportTicket(result.exportFile.url.split('/').pop() as string)
+  assert.ok(ticket)
+  assert.equal(ticket!.contentType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.readFile(ticket!.filePath)
+  assert.deepEqual(workbook.worksheets.map((s) => s.name), ['AUS| 店铺关门', '没有联系上'])
+  assert.equal(workbook.worksheets[0].getCell('A1').value, '运单号')
+  assert.equal(workbook.worksheets[0].getCell('A2').value, 'A1')
+  assert.equal(workbook.worksheets[0].getCell('A3').value, 'A2')
+  assert.equal(workbook.worksheets[1].rowCount, 2)
+})
+
+test('exportDatasetToFile：多表结果按 filterField/filterValue 逐表筛选，筛空的表直接不生成对应 sheet', async () => {
+  const datasetId = registerMultiSheetDataset([
+    { name: '组A', rows: [{ waybillNo: 'A1', metricVerdict: 'Y' }, { waybillNo: 'A2', metricVerdict: 'N' }], fieldDescriptions: {} },
+    { name: '组B', rows: [{ waybillNo: 'B1', metricVerdict: 'Y' }], fieldDescriptions: {} },
+  ])
+  const result = await exportDatasetToFile({ datasetId, regionCode: 'NSW', label: '未达标', filterField: 'metricVerdict', filterValue: 'N' })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.exportFile.rowCount, 1)
+  const ticket = await resolveExportTicket(result.exportFile.url.split('/').pop() as string)
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.readFile(ticket!.filePath)
+  assert.deepEqual(workbook.worksheets.map((s) => s.name), ['组A'])
+})
+
+test('exportDatasetToFile：多表结果筛选后所有表都空，明确报错，不生成空文件', async () => {
+  const datasetId = registerMultiSheetDataset([{ name: '组A', rows: [{ waybillNo: 'A1', metricVerdict: 'Y' }], fieldDescriptions: {} }])
+  const result = await exportDatasetToFile({ datasetId, regionCode: 'NSW', label: '未达标', filterField: 'metricVerdict', filterValue: 'N' })
+  assert.equal(result.ok, false)
+  assert.ok(!result.ok && result.error.includes('没有匹配'))
 })
 
 test('resolveExportTicket：不认识的 exportId（含路径穿越字符）直接返回 undefined，不去碰文件系统', async () => {

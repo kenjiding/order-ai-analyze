@@ -1,7 +1,31 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { extractRowsLabels, pickChartableRows, tryExtractChartableRows } from './autoVisualize'
+import { extractRowsLabels, pickChartableRows, tryExtractChartableRows, tryExtractSheets } from './autoVisualize'
 import type { CollectedCapabilityResult } from './capability'
+
+test('tryExtractSheets：按 codeGenReducer 规则 10 的 sheets 契约取出多张表，字段标签退回原始字段名兜底', () => {
+  const result = {
+    sheets: [
+      { name: 'AUS| 店铺关门', rows: [{ waybillNo: 'A1' }, { waybillNo: 'A2' }], rowsLabels: { waybillNo: '运单号' } },
+      { name: '没有联系上', rows: [{ waybillNo: 'B1' }] },
+    ],
+  }
+  const sheets = tryExtractSheets(result)
+  assert.equal(sheets?.length, 2)
+  assert.equal(sheets?.[0].name, 'AUS| 店铺关门')
+  assert.deepEqual(sheets?.[0].rows, [{ waybillNo: 'A1' }, { waybillNo: 'A2' }])
+  assert.equal(sheets?.[0].fieldDescriptions.waybillNo, '运单号')
+  assert.equal(sheets?.[1].fieldDescriptions.waybillNo, 'waybillNo（原始字段，没有现成的中文说明，参考样例数据判断含义）')
+})
+
+test('tryExtractSheets：没有 sheets 字段，或者某一项形状不对（缺 name/rows 不是数组）就跳过/返回 undefined，不抛异常', () => {
+  assert.equal(tryExtractSheets({ rows: [{ a: 1 }, { a: 2 }] }), undefined)
+  assert.equal(tryExtractSheets('纯文本结论'), undefined)
+  const partiallyValid = { sheets: [{ name: '有效', rows: [{ a: 1 }] }, { rows: [{ a: 1 }] }, { name: '行不是数组', rows: 'oops' }] }
+  const sheets = tryExtractSheets(partiallyValid)
+  assert.equal(sheets?.length, 1)
+  assert.equal(sheets?.[0].name, '有效')
+})
 
 test('tryExtractChartableRows：数组形式（一批同形状对象）直接当行数组', () => {
   const result = [

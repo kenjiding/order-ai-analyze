@@ -124,6 +124,23 @@ export function toStringRows(items: Array<Record<string, unknown>>): Record<stri
   })
 }
 
+/**
+ * 纯函数：取出 analyze_dataset 结果里模型按 codeGenReducer.ts 系统提示规则 10 给的多表契约——答案要
+ * 拆成几张各自独立成表的清单时，模型会用 sheets 代替 rows/rowsLabels，这里按同一套 rows/rowsLabels
+ * 解析规则（见 extractRowsLabels）逐表取出，不是另起一套新概念。调用方（orchestrator.ts）命中这个
+ * 就登记成多表数据集（registerMultiSheetDataset），之后 export_dataset 会自动按表拆成多个 sheet。
+ */
+export function tryExtractSheets(result: unknown): Array<{ name: string; rows: Record<string, string>[]; fieldDescriptions: Record<string, string> }> | undefined {
+  if (!isPlainObject(result) || !Array.isArray(result.sheets)) return undefined
+  const sheets = result.sheets
+    .filter((entry): entry is Record<string, unknown> => isPlainObject(entry) && typeof entry.name === 'string' && Array.isArray(entry.rows) && entry.rows.every(isPlainObject))
+    .map((entry) => {
+      const rows = toStringRows(entry.rows as Array<Record<string, unknown>>)
+      return { name: entry.name as string, rows, fieldDescriptions: fillMissingFieldDescriptions(rows, extractRowsLabels(entry)) }
+    })
+  return sheets.length ? sheets : undefined
+}
+
 function safeParseJson(text: string): unknown {
   try {
     return JSON.parse(text)

@@ -1,7 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatasetTooLargeError, MAX_DATASET_ROWS } from './datasetLimits'
-import { analyzeDataset, describeDataset, getDatasetColumn, registerDataset } from './datasetAnalyzer'
+import { analyzeDataset, describeDataset, getDatasetColumn, getDatasetRows, getDatasetSheets, registerDataset, registerMultiSheetDataset } from './datasetAnalyzer'
+
+test('registerMultiSheetDataset：登记多表结果，getDatasetSheets 取出原始分表结构，getDatasetRows 取到摊平后的兜底视图', () => {
+  const sheets = [
+    { name: 'AUS| 店铺关门', rows: [{ waybillNo: 'A1' }, { waybillNo: 'A2' }], fieldDescriptions: { waybillNo: '运单号' } },
+    { name: '没有联系上', rows: [{ waybillNo: 'B1' }], fieldDescriptions: { waybillNo: '运单号' } },
+  ]
+  const datasetId = registerMultiSheetDataset(sheets, 3_000)
+  assert.deepEqual(getDatasetSheets(datasetId, 3_000), sheets)
+  assert.deepEqual(getDatasetRows(datasetId, 3_000), [{ waybillNo: 'A1' }, { waybillNo: 'A2' }, { waybillNo: 'B1' }])
+})
+
+test('getDatasetSheets：普通单表数据集没有 sheets，返回 undefined，导出时退回现有单文件行为', () => {
+  const datasetId = registerDataset([{ waybillNo: 'W1' }], { waybillNo: '运单号' }, 4_000)
+  assert.equal(getDatasetSheets(datasetId, 4_000), undefined)
+})
 
 test('registerDataset + describeDataset：给模型的摘要不含全量 rows，只有样例', () => {
   const rows = Array.from({ length: 50 }, (_, i) => ({ waybillNo: String(i) }))

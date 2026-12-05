@@ -7,6 +7,7 @@ import { readLargeDatasetConcurrency } from '../../jobs/config'
  */
 export const LARGE_DATASET_CAPABILITY_IDS = new Set([
   'centerWaybillQuery',
+  'inboundScanQuery',
   'longTailOrders',
   'stagnantWaybill',
   'stationQuery',

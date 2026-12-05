@@ -11,10 +11,18 @@ import {
   verifyAuthoritativeInputs,
   type RunDataset,
 } from './capabilityClaims'
-import { analyzeDataset, describeDataset, fillMissingFieldDescriptions, getDatasetColumn, hydrateDatasets, registerDataset } from './datasetAnalyzer'
+import {
+  analyzeDataset,
+  describeDataset,
+  fillMissingFieldDescriptions,
+  getDatasetColumn,
+  hydrateDatasets,
+  registerDataset,
+  registerMultiSheetDataset,
+} from './datasetAnalyzer'
 import { exportDatasetToFile } from './datasetExport'
 import { DatasetTooLargeError } from './datasetLimits'
-import { extractRowsLabels, generateVisualization, pickChartableRows, toStringRows, tryExtractChartableRows } from './autoVisualize'
+import { extractRowsLabels, generateVisualization, pickChartableRows, toStringRows, tryExtractChartableRows, tryExtractSheets } from './autoVisualize'
 import type { AiVisualization } from '../../../../shared/aiAnalysis/visualization'
 import type { AiExportFile } from '../../../../shared/aiAnalysis/exportFile'
 import { resolveDatasetColumnRefs } from './datasetColumnRef'
@@ -144,7 +152,9 @@ const EXPORT_DATASET_TOOL: ChatCompletionTool = {
     name: EXPORT_DATASET_FN,
     description:
       '用户明确要"导出/下载"某批数据（比如"导出这批运单明细""把不达标的订单号导出给我"）时调用，把数据集生成一个文件，' +
-      '聊天里给用户一个下载链接——不要为了"导出"这个需求去念一长串订单号或者自己拼表格，数据本来就在数据集里，直接导出成文件。',
+      '聊天里给用户一个下载链接——不要为了"导出"这个需求去念一长串订单号或者自己拼表格，数据本来就在数据集里，直接导出成文件。' +
+      '如果 datasetId 指向的是 analyze_dataset 按多表（sheets）登记出来的分析结果，这里会自动导出成带对应多个 sheet 的 ' +
+      'xlsx（不需要也没有额外参数去指定"按什么分 sheet"——分组这件事在 analyze_dataset 那一步就该做完，不是在这里做）。',
     parameters: {
       type: 'object',
       properties: {
@@ -442,6 +452,13 @@ export const ORCHESTRATOR_RULES: readonly string[] = [
       '新的 datasetId，跟原始数据集是两份不同的数据——原始数据集是明细，新的是这次的分析/统计结果。export_dataset/' +
       '再次 analyze_dataset 时，按用户这次到底想要哪一份（"分析后的/处理后的/统计结果"还是"明细/原始数据/全部订单"）' +
       '选对应的 datasetId，不要图省事总是用最早拿到的那个。',
+    '13) 需要把多个指标/维度合并成一个数字才能回答的问题（加权综合分、A比B领先多少、按某个条件筛选后再算另一个口径…），' +
+      '如果这些指标都能从同一份明细数据集（同一个 datasetId）算出来，必须只调用一次 analyze_dataset，在这份明细上把' +
+      '所有中间指标和最终的合并/加权计算一次性写进生成的代码里算完——不能先分别调用几次 analyze_dataset 各自算出一个' +
+      '独立结果，再在最终答案文本里自己把这几个数字口算合并：这样算出来的数字不受代码执行校验，容易算错，而且后面' +
+      '自动配图只会挑中其中某一次调用的结果当数据源，跟你文本里口算出的数字对不上（已经在实际问答里出现过这个问题：' +
+      '文本说的"综合得分"其实是最后一次调用那一个指标本身的数字）。如果这几个指标分别来自不同的数据集、确实没法在' +
+      '一次 analyze_dataset 里合并，如实告诉用户"以下是各项分别的结果，暂不支持合成一个数字"，不能自己心算拼一个出来。',
 ]
 
 function buildUnsupportedMessage(reason: string, capabilities: CapabilityDefinition[]): string {
@@ -642,17 +659,26 @@ export async function runAgentOrchestrator(
       // 跟自动配图判断"要不要画图"用的是同一条确定性检测（tryExtractChartableRows）。没有这一步的话，
       // "分析后的数据"永远没有自己的 datasetId，export_dataset 只能导出原始明细，跟用户要的不是一回事。
       const analyzedResult = analyzed.ok ? analyzed.result : undefined
-      const resultRows = tryExtractChartableRows(analyzedResult)
+      // sheets 契约优先于 rows：模型按 codeGenReducer 系统提示规则 10 显式拆成多张表时，登记成多表
+      // 数据集，export_dataset 会自动按表拆出多个 sheet；没有 sheets 才退回现有的单表 rows 契约。
+      const extractedSheets = tryExtractSheets(analyzedResult)
+      const resultRows = extractedSheets ? undefined : tryExtractChartableRows(analyzedResult)
       // rowsLabels 是模型按 codeGenReducer 系统提示规则 9 给这批字段现起的中文短标签（只有写这段代码的
       // 模型自己知道 total/passRate 这类现场起的字段名是什么意思）——登记数据集时带上，导出成文件时才能
       // 生成看得懂的表头（见 datasetExport.ts 的 toCsv），不是事后去猜字段名拼语义。
-      const resultDatasetId = resultRows?.length
-        ? registerDataset(toStringRows(resultRows), fillMissingFieldDescriptions(toStringRows(resultRows), extractRowsLabels(analyzedResult)))
-        : undefined
+      const resultDatasetId = extractedSheets
+        ? registerMultiSheetDataset(extractedSheets)
+        : resultRows?.length
+          ? registerDataset(toStringRows(resultRows), fillMissingFieldDescriptions(toStringRows(resultRows), extractRowsLabels(analyzedResult)))
+          : undefined
       const resultDatasetHint = resultDatasetId
         ? `这次分析结果本身是一批可比较的记录，已登记为新数据集 datasetId=${resultDatasetId}` +
           `（跟原始数据集 datasetId=${decision.datasetId} 是两份不同的数据）。用户要导出/进一步分析的是这次的分析/统计结果，` +
-          '用这个新 datasetId；要导出/分析原始明细，才用原始的那个。'
+          '用这个新 datasetId；要导出/分析原始明细，才用原始的那个。' +
+          (extractedSheets
+            ? ` 这次已经按 ${extractedSheets.length} 张表登记（${extractedSheets.map((s) => s.name).join('、')}），对这个 datasetId 调用 ` +
+              'export_dataset 会自动导出成带这几个 sheet 的 xlsx，不需要再额外做什么。'
+            : '')
         : undefined
       const hints = [breakdownHint, resultDatasetHint].filter((h): h is string => Boolean(h))
       if (analyzed.ok) {

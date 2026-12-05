@@ -20,7 +20,18 @@ import { createShortTermCache } from './shortTermCache'
 const DATASET_TTL_MS = 10 * 60 * 1000
 const MAX_SHAREABLE_DATASET_ROWS = 10_000
 
-type DatasetEntry = { rows: Record<string, string>[]; fieldDescriptions: Record<string, string>; cachedAt: number }
+/** 一张独立成表的清单——对应 codeGenReducer.ts 系统提示规则 10 的 sheets 契约，导出时一张表一个 sheet */
+export type DatasetSheet = { name: string; rows: Record<string, string>[]; fieldDescriptions: Record<string, string> }
+
+type DatasetEntry = {
+  rows: Record<string, string>[]
+  fieldDescriptions: Record<string, string>
+  cachedAt: number
+  /** 只有模型按 sheets 契约产出多表结果时才有：rows/fieldDescriptions 是这些表摊平后的兜底视图
+   * （给 analyze_dataset/$datasetColumn 这类"按单一扁平表工作"的通用机制继续用），sheets 才是
+   * 真正的分表结构，只有 datasetExport.ts 关心它、按表渲染成多个 xlsx sheet。 */
+  sheets?: DatasetSheet[]
+}
 const datasets = new Map<string, DatasetEntry>()
 const sharedDatasets = createShortTermCache<DatasetEntry>({ namespace: 'dataset', ttlMs: DATASET_TTL_MS })
 
@@ -55,6 +66,24 @@ export function registerDataset(rows: Record<string, string>[], fieldDescription
   datasets.set(datasetId, entry)
   // 不 await：本 run 的读取都走进程内 Map，Redis 这一份只给"下一轮/别的 worker"用；
   // shortTermCache.set 内部已经捕获并记日志，不会把异常漏出来
+  if (rows.length <= MAX_SHAREABLE_DATASET_ROWS) void sharedDatasets.set(datasetId, entry)
+  return datasetId
+}
+
+/**
+ * 模型按 sheets 契约产出多表结果时登记用——跟 registerDataset 是同一套存储，只是多存一份 sheets
+ * 结构。rows/fieldDescriptions 摊平存全部表，保证这批数据照常受行数上限约束、照常能被
+ * analyze_dataset/$datasetColumn 当成一个普通数据集使用；只有 datasetExport.ts 会额外读 sheets
+ * 按表渲染成多个 xlsx sheet。
+ */
+export function registerMultiSheetDataset(sheets: DatasetSheet[], now = Date.now()): string {
+  const rows = sheets.flatMap((sheet) => sheet.rows)
+  assertWithinDatasetLimit(rows.length)
+  pruneExpired(now)
+  const datasetId = randomUUID()
+  const fieldDescriptions = fillMissingFieldDescriptions(rows, Object.assign({}, ...sheets.map((sheet) => sheet.fieldDescriptions)))
+  const entry: DatasetEntry = { rows, fieldDescriptions, sheets, cachedAt: now }
+  datasets.set(datasetId, entry)
   if (rows.length <= MAX_SHAREABLE_DATASET_ROWS) void sharedDatasets.set(datasetId, entry)
   return datasetId
 }
@@ -123,6 +152,12 @@ export function getDatasetRows(datasetId: string, now = Date.now()): Record<stri
  */
 export function getDatasetFieldDescriptions(datasetId: string, now = Date.now()): Record<string, string> | undefined {
   return getDataset(datasetId, now)?.fieldDescriptions
+}
+
+/** 给"导出数据集到文件"用（见 datasetExport.ts）：这个数据集如果是按 sheets 契约登记的多表结果，
+ * 取出真正的分表结构；普通单表数据集没有这个字段，返回 undefined，导出时退回现在的单文件行为。 */
+export function getDatasetSheets(datasetId: string, now = Date.now()): DatasetSheet[] | undefined {
+  return getDataset(datasetId, now)?.sheets
 }
 
 export type AnalyzeDatasetResult =

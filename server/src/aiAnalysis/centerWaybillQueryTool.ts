@@ -5,14 +5,6 @@ import { getDb, schema } from '../db'
 import { getGlobalImileToken } from '../feishu/globalImileToken'
 import { iMileStrToMs, localDateTimeInTz, resolveRegionTz, type AusTz } from '../imile/ausTimezone'
 import { queryImileInboundScansExport } from '../imile/inbound'
-import {
-  inboundCacheToday,
-  enumerateDates,
-  fetchAndStoreInboundScanDays,
-  loadInboundScanCacheDays,
-  loadInboundScanExportRecords,
-  missingInboundScanDates,
-} from '../imile/inboundScanCache'
 import { loadPriorityClientCodes } from '../priorityClients'
 import {
   BIZ_TYPE,
@@ -31,6 +23,7 @@ import { normalizeImileToken, runWithImileHubcode, sleep } from '../imile/shared
 import type { AgentRunNotice } from './agentRunEvents'
 import type { CapabilityDefinition, CapabilityParamsResult, CapabilityResult } from './core/capability'
 import { assertWithinDatasetLimit } from './core/datasetLimits'
+import { resolveInboundScanRecords, validateInboundDateRangeSpan } from './core/inboundScanResolver'
 import { createShortTermCache } from './core/shortTermCache'
 
 /** 批次数是展示前缀，活动身份留在导出链路自己生成的 activityId 上，这样每一批仍是独立的一条进度。 */
@@ -65,10 +58,6 @@ export function extractUniqueWaybillNosFromInboundRecords(records: Record<string
   return [...new Set(records.map((r) => r.waybillNo?.trim()).filter((no): no is string => !!no))]
 }
 
-/** 按时间范围查入站数据，单次最多支持的天数——iMile 到件扫描导出按天跑，范围太长会把一次查询拖得
- * 很久、也会让单次返回的运单量失控，必须在喂给上游之前先挡住，不能等查完才在别的闸口被拒 */
-export const MAX_INBOUND_QUERY_DAYS = 7
-
 export type InboundScanInfo = {
   scanDate: string
   /** 操作这一单入站扫描的人，也就是分拣员/小工，不是派件司机 */
@@ -94,12 +83,6 @@ export function buildScanDateLookup(records: Record<string, string>[]): Map<stri
   return lookup
 }
 
-/** 纯函数：iMile 接口报错是不是"这个 token 没有这个站点的数据权限"——站点权限由 iMile 接口自己
- * 管控，不是本系统能绕过或臆测的，命中就该如实告知用户，不能当成"当天没有入站"悄悄吞掉 */
-export function isLikelyImilePermissionDenied(error: { status: number; message: string }): boolean {
-  if (error.status === 401) return true
-  return /unauthorized|无权限|没有权限/i.test(error.message)
-}
 
 /** 没有具体运单号、只给了时间范围：按站点+日期读到件扫描缓存，缺的天（含当天）再导出并写入。 */
 async function resolveFromDateRange(
@@ -117,45 +100,14 @@ async function resolveFromDateRange(
    * 直接把这句话当成最终答案告知用户，不能继续往下算成"查到 0 条" */
   permissionDenied?: string
 }> {
-  if (await checkPauseRequested?.()) return { waybillNos: [], scanInfoByWaybillNo: new Map(), paused: true }
-
-  const token = await getGlobalImileToken(userId)
-  if (!token) throw new Error('还没有配置 iMile token，请先在"系统设置"里配置好之后再试')
-
-  const dates = enumerateDates(params.startDate, params.endDate)
-  const cached = await loadInboundScanCacheDays(params.stationCode, dates)
-  const missing = missingInboundScanDates({ dates, cached, today: inboundCacheToday() })
-  if (missing.length === 0) {
-    await reportSubProgress?.(`命中到件缓存，直接复用 ${params.startDate} ~ ${params.endDate} 的扫描记录`)
-  } else {
-    await reportSubProgress?.(`没有具体运单号，正在按时间范围（${missing[0]} ~ ${missing[missing.length - 1]}）查到件扫描记录获取运单号…`)
-    const stored = await fetchAndStoreInboundScanDays({
-      imileToken: normalizeImileToken(token),
-      stationCode: params.stationCode,
-      startDate: missing[0]!,
-      endDate: missing[missing.length - 1]!,
-      writeDates: missing,
-      onStep: reportSubProgress,
-      shouldAbort: checkPauseRequested,
-    })
-    if (!stored.ok) {
-      if (stored.status === POLL_ABORTED_STATUS) return { waybillNos: [], scanInfoByWaybillNo: new Map(), paused: true }
-      if (isLikelyImilePermissionDenied(stored)) {
-        return {
-          waybillNos: [],
-          scanInfoByWaybillNo: new Map(),
-          permissionDenied: `当前账号的 iMile token 没有「${params.stationCode}」这个站点的入站数据权限（接口返回未授权），不是这个站点当天没有包裹，请确认 token 配置或换一个有权限的站点`,
-        }
-      }
-      throw new Error(`到件扫描查询${stored.message}`)
-    }
+  const resolved = await resolveInboundScanRecords(params, userId, reportSubProgress, checkPauseRequested)
+  if (!resolved.ok) {
+    if ('paused' in resolved) return { waybillNos: [], scanInfoByWaybillNo: new Map(), paused: true }
+    return { waybillNos: [], scanInfoByWaybillNo: new Map(), permissionDenied: resolved.permissionDenied }
   }
-
-  const records = await loadInboundScanExportRecords(params.stationCode, dates)
-  if (!records) throw new Error('到件缓存写入后仍缺日期')
-  const waybillNos = extractUniqueWaybillNosFromInboundRecords(records)
+  const waybillNos = extractUniqueWaybillNosFromInboundRecords(resolved.records)
   await reportSubProgress?.(`拿到 ${waybillNos.length} 个运单号，开始查询运单详情…`)
-  return { waybillNos, scanInfoByWaybillNo: buildScanDateLookup(records) }
+  return { waybillNos, scanInfoByWaybillNo: buildScanDateLookup(resolved.records) }
 }
 
 /** 用户直接给了运单号：单独查一次这些号的到件扫描记录，只为了拿入站时间（2D/3D 要用），查不到就留空 */
@@ -328,15 +280,8 @@ export function validateCenterWaybillQueryParams(rawArgs: unknown): CapabilityPa
     }
     const startDate = args.startDate.trim()
     const endDate = args.endDate.trim()
-    const spanDays = enumerateDates(startDate, endDate).length
-    if (spanDays > MAX_INBOUND_QUERY_DAYS) {
-      return {
-        ok: false,
-        error:
-          `按时间范围查入站数据一次最多支持 ${MAX_INBOUND_QUERY_DAYS} 天，当前请求跨度 ${spanDays} 天——数据量太大，` +
-          '请提醒用户由于数据量巨大一次最多只能分析一周的数据，缩小到 7 天以内，或分成多段按周分别查询后再汇总',
-      }
-    }
+    const spanCheck = validateInboundDateRangeSpan(startDate, endDate)
+    if (!spanCheck.ok) return spanCheck
     return {
       ok: true,
       params: { mode: 'dateRange', startDate, endDate, stationCode: rawStationCode } satisfies CenterWaybillQueryParams,
@@ -489,7 +434,10 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     '一周的数据"，并分成多段按周分别查询再汇总，不要连续替用户发起几十次调用。' +
     'iMile 接口本身按 token 控制站点数据权限：如果某个站点查不到数据、或者接口报未授权/401，大概率是当前账号' +
     '没有这个站点的权限，不是这个站点当天真的没有包裹，要如实告知用户是权限问题，不要编造"查无记录"之类的结论。' +
-    '返回的是原始数据集，字段多、问法开放，拿到结果后要用 analyze_dataset 对这批数据做具体提问才能回答用户的问题。',
+    '返回的是原始数据集，字段多、问法开放，拿到结果后要用 analyze_dataset 对这批数据做具体提问才能回答用户的问题。' +
+    '如果问题只涉及入站扫描本身就有的字段（商家归属/操作人/入站时间/路由编码/收件人城市省份邮编），不涉及' +
+    '派件司机、问题件、退件、NDR、签收时间这类详情专属字段，也不涉及 24H 派签/2D/3D/4D/ND 时效，优先用更' +
+    '便宜的 inboundScanQuery，不要为了这类问题绕一圈运单详情导出。',
   glossary: {
     scanDate: '入站时间，来自到件扫描记录；查不到对应记录时为空。以入站时间为起点的时效口径（2D/3D/4D/ND）都用它',
     operator: '入站操作人，也就是扫描这个包裹入站的分拣员/小工，不是派件司机，也不是最新扫描人（lastScanUserName）',

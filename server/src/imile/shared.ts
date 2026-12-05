@@ -260,6 +260,15 @@ export function isRetryableBusyFailure(failure: ImileBusinessFailure): boolean {
   return /system is busy/i.test(failure.message) || /系统繁忙/.test(failure.message)
 }
 
+/** 站点数据权限由 iMile 接口自己管控，不是本系统能绕过或臆测的：HTTP 401，或业务失败文案里
+ * 带 unauthorized/无权限，都认定是"这个 token 没有这个站点的数据权限"，命中就该如实告知用户，
+ * 不能当成"当天没有数据"悄悄吞掉。调用方（centerWaybillQueryTool/inboundScanQueryTool 等）
+ * 共用同一条判定，不要各自写一份正则。 */
+export function isLikelyImilePermissionDenied(error: { status: number; message: string }): boolean {
+  if (error.status === 401) return true
+  return /unauthorized|无权限|没有权限/i.test(error.message)
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }

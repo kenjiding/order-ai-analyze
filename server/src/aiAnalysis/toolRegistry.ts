@@ -1,4 +1,5 @@
 import { centerWaybillQueryCapability } from './centerWaybillQueryTool'
+import { inboundScanQueryCapability } from './inboundScanQueryTool'
 import { longTailCapability } from './longTailTool'
 import { stagnantWaybillCapability } from './stagnantWaybillTool'
 import { stationQueryCapability } from './stationQueryTool'
@@ -26,6 +27,7 @@ export async function getCapabilityById(id: string): Promise<CapabilityDefinitio
 registerCapabilityProvider({
   listCapabilities: async () => [
     centerWaybillQueryCapability,
+    inboundScanQueryCapability,
     supplierConfigCapability,
     stagnantWaybillCapability,
     longTailCapability,

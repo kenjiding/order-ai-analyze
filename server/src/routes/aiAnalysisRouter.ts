@@ -162,7 +162,7 @@ aiAnalysisRouter.get('/exports/:exportId', requirePermission('menu:ai-analysis')
   if (!requestIsSuperAdmin(req) && ticket.regionCode !== requestRegionCode(req)) {
     return res.status(403).json({ error: '没有权限下载这份导出' })
   }
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+  res.setHeader('Content-Type', ticket.contentType)
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(ticket.filename)}"`)
   const stream = createReadStream(ticket.filePath)
   stream.on('error', () => res.status(404).json({ error: '导出文件已被清理，请重新问一次生成新的导出' }))

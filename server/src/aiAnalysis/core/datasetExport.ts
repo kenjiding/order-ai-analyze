@@ -18,19 +18,25 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import ExcelJS from 'exceljs'
 import type { AiExportFile } from '../../../../shared/aiAnalysis/exportFile'
-import { getDatasetFieldDescriptions, getDatasetRows } from './datasetAnalyzer'
+import { getDatasetFieldDescriptions, getDatasetRows, getDatasetSheets, type DatasetSheet } from './datasetAnalyzer'
 import { createShortTermCache } from './shortTermCache'
 
 const EXPORT_TTL_MS = 60 * 60 * 1000 // 1 小时——比对话里数据集本身的 10 分钟 TTL 长，给用户留出点下载的时间
-const FILE_NAME_PATTERN = /^[0-9a-f-]{36}\.csv$/
+/** exportId 本身的格式校验，跟实际落盘的文件名后缀（.csv 还是 .xlsx）无关——见 resolveExportTicket */
+const EXPORT_ID_PATTERN = /^[0-9a-f-]{36}$/
+/** 目录清理用：两种落盘后缀都要扫到，见 purgeOldAiExportFiles */
+const FILE_NAME_PATTERN = /^[0-9a-f-]{36}\.(csv|xlsx)$/
+const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8'
+const XLSX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 export function getExportDir(): string {
   const configured = String(process.env.AI_EXPORT_DIR ?? '').trim()
   return configured ? resolve(configured) : resolve(process.cwd(), 'upload-storage/ai-exports')
 }
 
-type ExportTicket = { filePath: string; regionCode: string; filename: string }
+type ExportTicket = { filePath: string; regionCode: string; filename: string; contentType: string }
 const ticketsInProcess = new Map<string, ExportTicket & { cachedAt: number }>()
 const ticketsShared = createShortTermCache<ExportTicket>({ namespace: 'aiExport', ttlMs: EXPORT_TTL_MS })
 
@@ -76,6 +82,35 @@ function toCsv(rows: Array<Record<string, string>>, fieldDescriptions: Record<st
   return lines.join('\r\n')
 }
 
+/** sheet 名不允许的字符（\/*?:[]）及长度上限（Excel 硬限 31 字符），重名加序号后缀区分 */
+function sanitizeSheetName(name: string, usedNames: Set<string>): string {
+  const base = name.replace(/[\\/*?:[\]]/g, '_').trim().slice(0, 31) || '未命名'
+  let candidate = base
+  let suffix = 2
+  while (usedNames.has(candidate)) {
+    const suffixText = `_${suffix}`
+    candidate = `${base.slice(0, 31 - suffixText.length)}${suffixText}`
+    suffix += 1
+  }
+  usedNames.add(candidate)
+  return candidate
+}
+
+function buildWorkbook(sheets: DatasetSheet[]): ExcelJS.Workbook {
+  const workbook = new ExcelJS.Workbook()
+  const usedNames = new Set<string>()
+  for (const sheet of sheets) {
+    const worksheet = workbook.addWorksheet(sanitizeSheetName(sheet.name, usedNames))
+    const columns = [...new Set(sheet.rows.flatMap((row) => Object.keys(row)))]
+    const headerRow = worksheet.addRow(columns.map((col) => buildHeaderLabel(col, sheet.fieldDescriptions)))
+    headerRow.eachCell((cell) => {
+      cell.font = { bold: true }
+    })
+    for (const row of sheet.rows) worksheet.addRow(columns.map((col) => row[col] ?? ''))
+  }
+  return workbook
+}
+
 export type ExportDatasetParams = {
   datasetId: string
   regionCode: string
@@ -88,12 +123,43 @@ export type ExportDatasetParams = {
 
 export type ExportDatasetResult = { ok: true; exportFile: AiExportFile } | { ok: false; error: string }
 
+function applyFilter(rows: Record<string, string>[], params: ExportDatasetParams): Record<string, string>[] {
+  return params.filterField && params.filterValue !== undefined ? rows.filter((row) => row[params.filterField as string] === params.filterValue) : rows
+}
+
+/**
+ * 数据集是模型按 sheets 契约（见 codeGenReducer.ts 规则 10）登记出来的多表结果时走这条路：
+ * 每张表各自按 filterField/filterValue 筛一遍（跟单表路径同一套筛选语义），渲染成一个 xlsx，
+ * 一张表一个 sheet——分成几张表、每张叫什么名字，都是模型自己在分析代码里决定的，这里只管
+ * "收到几张表就渲染几个 sheet"这一个纯结构性步骤，不关心表是按什么业务维度拆出来的。
+ */
+async function exportSheetsToFile(params: ExportDatasetParams, sheets: DatasetSheet[]): Promise<ExportDatasetResult> {
+  const filtered = sheets.map((sheet) => ({ ...sheet, rows: applyFilter(sheet.rows, params) })).filter((sheet) => sheet.rows.length > 0)
+  const totalRows = filtered.reduce((sum, sheet) => sum + sheet.rows.length, 0)
+  if (totalRows === 0) {
+    return { ok: false, error: params.filterField ? `按 ${params.filterField}=${params.filterValue} 筛选后没有匹配的记录，没有可导出的数据` : '这批数据集是空的，没有可导出的数据' }
+  }
+
+  const exportId = randomUUID()
+  const dir = getExportDir()
+  await mkdir(dir, { recursive: true })
+  const filePath = join(dir, `${exportId}.xlsx`)
+  await writeFile(filePath, Buffer.from(await buildWorkbook(filtered).xlsx.writeBuffer()))
+
+  const filename = `${params.label}.xlsx`
+  await setTicket(exportId, { filePath, regionCode: params.regionCode, filename, contentType: XLSX_CONTENT_TYPE })
+
+  return { ok: true, exportFile: { filename, url: `/api/ai-analysis/exports/${exportId}`, rowCount: totalRows } }
+}
+
 export async function exportDatasetToFile(params: ExportDatasetParams): Promise<ExportDatasetResult> {
   const rows = getDatasetRows(params.datasetId)
   if (!rows) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
 
-  const filtered =
-    params.filterField && params.filterValue !== undefined ? rows.filter((row) => row[params.filterField as string] === params.filterValue) : rows
+  const sheets = getDatasetSheets(params.datasetId)
+  if (sheets) return exportSheetsToFile(params, sheets)
+
+  const filtered = applyFilter(rows, params)
   if (filtered.length === 0) {
     return { ok: false, error: params.filterField ? `按 ${params.filterField}=${params.filterValue} 筛选后没有匹配的记录，没有可导出的数据` : '这批数据集是空的，没有可导出的数据' }
   }
@@ -106,14 +172,14 @@ export async function exportDatasetToFile(params: ExportDatasetParams): Promise<
   await writeFile(filePath, toCsv(filtered, fieldDescriptions), 'utf-8')
 
   const filename = `${params.label}.csv`
-  await setTicket(exportId, { filePath, regionCode: params.regionCode, filename })
+  await setTicket(exportId, { filePath, regionCode: params.regionCode, filename, contentType: CSV_CONTENT_TYPE })
 
   return { ok: true, exportFile: { filename, url: `/api/ai-analysis/exports/${exportId}`, rowCount: filtered.length } }
 }
 
 /** 下载路由用：校验小票存在、校验请求者的 regionCode 是否跟当初生成这份导出的一致 */
 export async function resolveExportTicket(exportId: string): Promise<ExportTicket | undefined> {
-  if (!FILE_NAME_PATTERN.test(`${exportId}.csv`)) return undefined // 文件名白名单校验，杜绝路径穿越
+  if (!EXPORT_ID_PATTERN.test(exportId)) return undefined // 格式白名单校验，杜绝路径穿越；真实后缀以小票记的 filePath 为准
   return getTicket(exportId)
 }
 

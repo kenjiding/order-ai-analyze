@@ -33,4 +33,6 @@
 
 - **AI 分析 agent（mandatory）**: agent 跟运营系统是分开的两件东西——**不要把运营系统封装的业务逻辑搬进 `server/src/aiAnalysis/`**（通用接口/基础函数可以复用）。新增东西先分清是哪一类：新**数据来源** → 加取数能力（只改它自己那个文件 + `toolRegistry.ts` + `routingEval.ts` 用例，不往 `core/orchestrator.ts` 的全局规则加能力专属 prose；跨能力知识用 `claims`/`inputClaims` 声明；`availableFields` 只放一行短标签）；新**业务指标/判定规则** → 往 `core/businessGlossary.ts` 的口径登记表加一条（`rule`/`fields`/`denominator`/`unknown` 四项必填）+ 往 `metricEval/fixtures/` 补黄金标准，**不要加能力、也不要加算好的字段**。某条指标必须精确时给那条口径填 `compute?`/`verify?`，不是新建能力。完整流程：`AGENTS.md` §AI 分析 agent 的两条接入路径。
 
+- **AI 分析 agent 新增/修 bug 必须架构优先，禁止局部打补丁（mandatory）**：agent 模块任何新增功能或修 bug，先确认是"现有通用机制（取数能力的 `claims`/`inputClaims` 声明、`businessGlossary.ts` 口径登记表、`analyze_dataset` 现场写代码的输出契约）没覆盖到"，再决定怎么改——**不允许为某个具体场景单开一个结构化参数或专属分支去"打补丁"**，哪怕参数名看起来通用（比如"按任意字段分组"），只要是为了迎合某一类具体问法才加的，就是枚举，不是泛化，下一个"千奇百怪"的需求又要再加一个。真正缺口在于某个通用契约没覆盖到，就扩展那个契约本身，让模型在契约范围内自己写代码产出任意结构——不是在调用层加分支。详见 `AGENTS.md` §AI 分析 agent 的两条接入路径。
+
 - **调试/验证脚本用后即删（mandatory）**：为排查问题、验证假设临时写的脚本（例如 `server/src/tmp-*.ts` 这类对比真实数据、调用 iMile/Janus 接口核实字段的脚本），跑完拿到结论后必须立即删除，不得留在仓库里，也不能提交。每次这类调试结束前，用 `git status` 核对一遍，确认没有遗留的临时文件。

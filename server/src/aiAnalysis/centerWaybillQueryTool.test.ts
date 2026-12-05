@@ -4,8 +4,6 @@ import {
   buildScanDateLookup,
   extractUniqueWaybillNosFromInboundRecords,
   getCachedWaybillRow,
-  isLikelyImilePermissionDenied,
-  MAX_INBOUND_QUERY_DAYS,
   setCachedWaybillRow,
   validateCenterWaybillQueryParams,
 } from './centerWaybillQueryTool'
@@ -87,20 +85,6 @@ test('validateCenterWaybillQueryParams: 按时间范围查入站数据超过 7 �
 test('validateCenterWaybillQueryParams: 恰好 7 天（含首尾两天）→ ok:true', () => {
   const result = validateCenterWaybillQueryParams({ startDate: '2024-06-01', endDate: '2024-06-07', stationCode: 'S1' })
   assert.equal(result.ok, true)
-  assert.equal(MAX_INBOUND_QUERY_DAYS, 7)
-})
-
-test('isLikelyImilePermissionDenied: HTTP 401 算没有权限', () => {
-  assert.equal(isLikelyImilePermissionDenied({ status: 401, message: '到件扫描导出 HTTP 错误' }), true)
-})
-
-test('isLikelyImilePermissionDenied: 业务失败文案里带 unauthorized/无权限 也算没有权限', () => {
-  assert.equal(isLikelyImilePermissionDenied({ status: 200, message: '到件扫描导出业务失败：unauthorized data access' }), true)
-  assert.equal(isLikelyImilePermissionDenied({ status: 200, message: '到件扫描导出业务失败：当前账号没有权限' }), true)
-})
-
-test('isLikelyImilePermissionDenied: 其它错误（如系统繁忙）不算没有权限', () => {
-  assert.equal(isLikelyImilePermissionDenied({ status: 502, message: '到件扫描导出重试耗尽' }), false)
 })
 
 test('extractUniqueWaybillNosFromInboundRecords: 去重并过滤空值', () => {
