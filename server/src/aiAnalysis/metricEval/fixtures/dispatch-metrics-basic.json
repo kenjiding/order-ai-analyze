@@ -1,7 +1,7 @@
 {
   "id": "dispatch-metrics-basic",
   "capturedAt": "2026-12-03",
-  "note": "覆盖：周一~周四滚动窗口 / 周五·周六·周日到件跨周末到下周一 / 空值两态（EV006/EV007 是「起点有、终点一直没发生、且截止时间早就过了」→ 真未达标，不是判定不了；EV008 是「连起点都没有」→ 真判定不了） / 跨州时区对照（EV004 的 SA 站点与 EV005 的 VIC 站点是同一个墨尔本时刻，达标结论相反） / 48 小时边界两侧各一单。黄金标准按 core/businessGlossary.ts 当前的 computeTimeWindowMet/computeBefore11ExitMet 语义算出（2026-12 改过一次：以前把「终点一直没发生」无条件当判定不了，导致真实场景里「未达标」长期显示 0——改成按「现在是否已经超过截止时间」区分「还在等」和「真没达标」）。",
+  "note": "覆盖：周一~周四滚动窗口 / 周五·周六·周日到件跨周末到下周一 / 空值两态（EV006/EV007 是「起点有、终点一直没发生、且截止时间早就过了」→ 真未达标，不是判定不了；EV008 是「连起点都没有」→ 真判定不了） / 跨州时区对照（EV004 的 SA 站点与 EV005 的 VIC 站点是同一个墨尔本时刻，达标结论相反） / 48 小时边界两侧各一单。黄金标准按 core/businessGlossary.ts 当前的 computeTimeWindowMet/computeBefore11ExitMet 语义算出（2026-12 改过一次：以前把「终点一直没发生」无条件当判定不了，导致真实场景里「未达标」长期显示 0——改成按「现在是否已经超过截止时间」区分「还在等」和「真没达标」）。 本地件次日签收：EV003/EV010 temu、EV007 shein 不是本地件，不进分母；EV005 入站 01-12 20:00 签收 01-13（次日日历日内达标，但超过 24 小时滚动窗口——专门区分\"日历日次日\"和\"24 小时内\"）。",
   "fieldDescriptions": {
     "waybillNo": "运单号",
     "firstDsArriveDate": "DS首次到件时间",
@@ -12,7 +12,8 @@
     "signDateLocal": "签收时间（签收站点所在州的当地时间）",
     "lastProblemDate": "最新问题件上报时间",
     "dispatchStation": "派件网点",
-    "clientCode": "商家编号"
+    "clientCode": "商家编号",
+    "clientCodeBrand": "包裹品牌归属（\"local\" 才是本地件；temu/shein 是平台包裹）"
   },
   "rows": [
     {
@@ -25,7 +26,8 @@
       "signDateLocal": "2025-01-07 14:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C001"
+      "clientCode": "C001",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV002",
@@ -37,7 +39,8 @@
       "signDateLocal": "2025-01-08 19:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C001"
+      "clientCode": "C001",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV003",
@@ -49,7 +52,8 @@
       "signDateLocal": "2025-01-13 17:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C002"
+      "clientCode": "C002",
+      "clientCodeBrand": "temu"
     },
     {
       "waybillNo": "EV004",
@@ -61,7 +65,8 @@
       "signDateLocal": "2025-01-14 08:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C002"
+      "clientCode": "C002",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV005",
@@ -73,7 +78,8 @@
       "signDateLocal": "2025-01-13 20:00",
       "lastProblemDate": "",
       "dispatchStation": "MEL-der",
-      "clientCode": "C003"
+      "clientCode": "C003",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV006",
@@ -85,7 +91,8 @@
       "signDateLocal": "",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C001"
+      "clientCode": "C001",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV007",
@@ -97,7 +104,8 @@
       "signDateLocal": "",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C001"
+      "clientCode": "C001",
+      "clientCodeBrand": "shein"
     },
     {
       "waybillNo": "EV008",
@@ -109,7 +117,8 @@
       "signDateLocal": "2025-01-08 13:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C001"
+      "clientCode": "C001",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV009",
@@ -121,7 +130,8 @@
       "signDateLocal": "2025-01-10 08:30",
       "lastProblemDate": "2025-01-09 15:00:00",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C002"
+      "clientCode": "C002",
+      "clientCodeBrand": "local"
     },
     {
       "waybillNo": "EV010",
@@ -133,7 +143,8 @@
       "signDateLocal": "2025-01-11 06:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C003"
+      "clientCode": "C003",
+      "clientCodeBrand": "temu"
     },
     {
       "waybillNo": "EV011",
@@ -145,7 +156,8 @@
       "signDateLocal": "2025-01-13 08:30",
       "lastProblemDate": "",
       "dispatchStation": "ADL-ken",
-      "clientCode": "C003"
+      "clientCode": "C003",
+      "clientCodeBrand": "local"
     }
   ],
   "expected": {
@@ -226,6 +238,23 @@
         "EV008": "",
         "EV009": "Y",
         "EV010": "Y",
+        "EV011": "N"
+      }
+    },
+    "本地件次日签收": {
+      "met": 2,
+      "unmet": 5,
+      "total": 7,
+      "unknown": 1,
+      "rate": 0.2857,
+      "perRow": {
+        "EV001": "Y",
+        "EV002": "N",
+        "EV004": "N",
+        "EV005": "Y",
+        "EV006": "N",
+        "EV008": "",
+        "EV009": "N",
         "EV011": "N"
       }
     }

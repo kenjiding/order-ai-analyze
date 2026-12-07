@@ -36,7 +36,7 @@ function scoreTone(score: number): string {
 
 /**
  * 合并排名推送模式下的汇总表：全部供应商一张图，只展示排名/综合分/勾选指标，
- * 不展开路由码明细。推给哪些供应商群由外层勾选决定，这里显示的供应商范围固定不受那个勾选影响。
+ * 不展开路由码明细。只有外层勾选的供应商参与排名。
  */
 export function DispatchPushMergedRankingTable({
   suppliers,
@@ -45,7 +45,7 @@ export function DispatchPushMergedRankingTable({
   dayCount,
   weights,
 }: {
-  /** 当前区间内有数据的供应商（= DispatchDataPushModal 的 pushableSuppliers） */
+  /** 勾选要推送的供应商（= DispatchDataPushModal 的 previewSuppliers），只有它们参与排名 */
   suppliers: DispatchSupplierNode[]
   rankingPool: DispatchRankingPoolResult
   metricKeys: DispatchPushMetricKey[]

@@ -1,6 +1,6 @@
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 import { createAiAnalysisCompletion, createAiAnalysisLlm } from './llmClient'
-import { buildOrchestratorSystemPrompt, buildOrchestratorToolSchemas, resolveOrchestratorDecision } from './core/orchestrator'
+import { buildOrchestratorSystemPrompt, buildOrchestratorToolSchemas, resolveOrchestratorDecisions } from './core/orchestrator'
 import { listCapabilities } from './toolRegistry'
 import type { CapabilityDefinition } from './core/capability'
 
@@ -35,7 +35,7 @@ export const ROUTING_CASES: RoutingCase[] = [
     mustNotCall: ['report_unsupported', 'inboundScanQuery'],
     intent:
       '指标口径不再枚举成能力：24H 派签登记在业务术语表里，先取明细（按时间范围查要先核对站点编码）' +
-      '再用 analyze_dataset 带 metricTerm 按口径算；绝不能因为"没有专门的达标率能力"就判不支持。' +
+      '再用 analyze_dataset 带 metricTerms 按口径算；绝不能因为"没有专门的达标率能力"就判不支持。' +
       '必须走 centerWaybillQuery 而不是更便宜的 inboundScanQuery——这条口径要用签收时间，入站扫描记录里没有',
   },
   {
@@ -306,51 +306,66 @@ export async function runMultiStepRoutingEval(): Promise<MultiStepRoutingEvalRes
         messages: conversation,
       })
       const message = completion.choices[0]?.message
-      const decision = resolveOrchestratorDecision(message, capabilityIds)
+      const decisions = resolveOrchestratorDecisions(message, capabilityIds)
 
-      if (
-        decision.action === 'call_capability' ||
-        decision.action === 'analyze_dataset' ||
-        decision.action === 'export_dataset'
-      ) {
-        // 跟真实 orchestrator 循环（orchestrator.ts 规则 602-609 那段）同一条约定：这轮如果一次性发了
-        // 多个 tool_calls，resolveOrchestratorDecision 只处理第一个，其余的也必须给个占位 tool 结果，
-        // 否则下一轮请求会因为"有 tool_call 没对应结果"被 API 直接拒绝（400）——这里漏了会整个评测崩掉，
-        // 不是数值对不对的问题，是消息格式硬性要求。
-        if (message) conversation.push(message as ChatCompletionMessageParam)
-        for (const extra of message?.tool_calls?.slice(1) ?? []) {
-          conversation.push({ role: 'tool', tool_call_id: extra.id, content: JSON.stringify({ error: '本轮只处理一个工具调用，这个已跳过' }) })
+      // 跟线上 orchestrator 同一条约定（见 ORCHESTRATOR_RULES 规则 16）：一轮可以有多个 tool_calls，
+      // 每一个都要记进 actions、也都必须回一条 tool 结果，少一条下一轮请求就会被 API 直接拒绝（400）。
+      // 收尾动作只认"这一轮就它一个"，混在取数调用里的按线上同样的方式拒掉——评测必须跟线上同一套
+      // 调度规则，否则测出来的链路跟真实跑的不是一回事。
+      const sole = decisions.length === 1 ? decisions[0] : undefined
+      if (sole && sole.action !== 'call_capability' && sole.action !== 'analyze_dataset' && sole.action !== 'export_dataset' && sole.action !== 'join_datasets') {
+        // finish_answer / ask_user / report_unsupported / direct_reply / clarify：链路到此为止
+        actions.push(`stop:${sole.action}`)
+        finished = true
+        break
+      }
+
+      if (message) conversation.push(message as ChatCompletionMessageParam)
+      for (const decision of decisions) {
+        if (decision.action === 'call_capability') {
+          actions.push(decision.capabilityId)
+          datasetCounter += 1
+          const capability = capabilityById.get(decision.capabilityId)
+          const fakeResult = capability
+            ? fakeCapabilityToolResult(capability, `fake-ds-${datasetCounter}`, testCase.fakeAuthoritativeValues)
+            : { ok: false, error: '未知能力' }
+          conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(fakeResult) })
+          continue
         }
+        if (decision.action === 'analyze_dataset') {
+          actions.push('analyze_dataset')
+          conversation.push({
+            role: 'tool',
+            tool_call_id: decision.toolCallId,
+            content: JSON.stringify({ ok: true, result: { kind: 'content', content: '示例分析结果' } }),
+          })
+          continue
+        }
+        if (decision.action === 'join_datasets') {
+          actions.push('join_datasets')
+          datasetCounter += 1
+          conversation.push({
+            role: 'tool',
+            tool_call_id: decision.toolCallId,
+            content: JSON.stringify({ ok: true, datasetId: `fake-ds-${datasetCounter}`, rowCount: 1 }),
+          })
+          continue
+        }
+        if (decision.action === 'export_dataset') {
+          actions.push('export_dataset')
+          conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ ok: true, filename: '示例导出.csv', rowCount: 1 }) })
+          continue
+        }
+        // 收尾动作/不存在的工具名跟取数调用混在同一轮：线上拒掉这一个、让模型下一轮重新决定
+        if (decision.action === 'clarify') {
+          if (decision.toolCallId) {
+            conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: '这个工具名不在已注册的工具列表里' }) })
+          }
+          continue
+        }
+        actions.push(`mixed:${decision.action}`)
+        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ error: '收尾动作只能单独一轮发' }) })
       }
-
-      if (decision.action === 'call_capability') {
-        actions.push(decision.capabilityId)
-        datasetCounter += 1
-        const capability = capabilityById.get(decision.capabilityId)
-        const fakeResult = capability
-          ? fakeCapabilityToolResult(capability, `fake-ds-${datasetCounter}`, testCase.fakeAuthoritativeValues)
-          : { ok: false, error: '未知能力' }
-        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify(fakeResult) })
-        continue
-      }
-      if (decision.action === 'analyze_dataset') {
-        actions.push('analyze_dataset')
-        conversation.push({
-          role: 'tool',
-          tool_call_id: decision.toolCallId,
-          content: JSON.stringify({ ok: true, result: { kind: 'content', content: '示例分析结果' } }),
-        })
-        continue
-      }
-      if (decision.action === 'export_dataset') {
-        actions.push('export_dataset')
-        conversation.push({ role: 'tool', tool_call_id: decision.toolCallId, content: JSON.stringify({ ok: true, filename: '示例导出.csv', rowCount: 1 }) })
-        continue
-      }
-      // finish_answer / ask_user / report_unsupported / direct_reply / clarify：链路到此为止
-      actions.push(`stop:${decision.action}`)
-      finished = true
-      break
     }
     if (!finished) actions.push(`stop:超过 ${MAX_MULTI_STEP_ITERATIONS} 步未收尾`)
 
@@ -407,7 +422,9 @@ export async function runRoutingEval(): Promise<RoutingEvalResult[]> {
         { role: 'user', content: testCase.question },
       ],
     })
-    const decision = resolveOrchestratorDecision(completion.choices[0]?.message, capabilityIds)
+    // 单步路由评测只看"第一个意图选对了没有"：这里的用例本身都是一步就能定位能力的问法，
+    // 模型真发了多个调用也只取第一个（多步链路由 runMultiStepRoutingEval 覆盖）
+    const decision = resolveOrchestratorDecisions(completion.choices[0]?.message, capabilityIds)[0]
     const picked =
       decision.action === 'call_capability' ? decision.capabilityId : decision.action === 'clarify' ? '(没调工具)' : decision.action
     const notAllowed = testCase.mustNotCall?.includes(picked)

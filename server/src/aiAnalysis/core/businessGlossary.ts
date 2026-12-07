@@ -7,8 +7,9 @@ import { isDispatch24hMet, resolveDispatch24hWindowRule, type Dispatch24hWaybill
  *
  * 两件事：
  * 1. **认词 → 指路**：用户问"滞留""长尾单""本地件"时，这张表告诉大脑模型这个词指什么、该调哪个取数能力。
- * 2. **可执行口径**：指标类术语带 `definition`。模型调 analyze_dataset 时带上 metricTerm，系统就把这段
- *    口径原文直接交给写分析代码的那一步（见 codeGenReducer 的 metricDefinition 参数）。
+ * 2. **可执行口径**：指标类术语带 `definition`。模型调 analyze_dataset 时在 metricTerms 里列出这次用到的
+ *    口径（可以好几条），系统就把这些口径原文交给写分析代码的那一步，填了 `compute` 的口径还会作为
+ *    `metrics["术语名"](rows)` 注入代码沙箱（见 codeGenReducer 的 metrics 参数）。
  *
  * 为什么口径写在这里、而不是写死成代码里的字段/能力：业务逻辑会不断增加，每加一个指标就枚举一个能力
  * 或一个算好的字段，能力数和上下文都会跟着膨胀，而且只能回答"已经被枚举过"的问法。口径化之后，
@@ -18,7 +19,12 @@ import { isDispatch24hMet, resolveDispatch24hWindowRule, type Dispatch24hWaybill
  * （挑错时间字段、分母算错、把空值当未达标、工作日没跳周末）。少填一个，护栏测试会失败。
  */
 
-/** 达标率这类指标共用的输出格式——固定形状才能被数值评测逐单比对，也方便报告直接引用 */
+/**
+ * 达标率类口径统一的返回形状——固定形状才能被数值评测逐单比对（见 metricEval），也是 `compute` 函数
+ * 注入沙箱后 `metrics[术语名](rows)` 的返回值形状（见 codeGenReducer 提示词）。
+ * 只有离线评测会把它当"输出格式要求"渲染进口径原文；线上 analyze_dataset 不要求模型照这个格式返回——
+ * 线上问法是自由的（按供应商拆、多个指标合成综合分…），模型在代码里按需取用这几个字段。
+ */
 export const RATE_OUTPUT_SHAPE =
   '返回格式必须是 { met: 达标数, unmet: 未达标数, unknown: 判定不了的条数, total: met+unmet, ' +
   'rate: met/total 保留4位小数, perRow: { "<运单号>": "Y"|"N"|"" } }。' +
@@ -35,16 +41,33 @@ export type MetricDefinition = {
   denominator: string
   /** 空值/判定不了的怎么处理。必填——空不等于未达标，这是最常见的算错方式 */
   unknown: string
+  /**
+   * 用户问"今天/昨天/某天/某个日期范围"时，按哪个字段的日期部分判断一单是否"属于那天"。必填——
+   * 这是模型现场写代码时最容易自由发挥、而且错了也看不出来的一处：同一个口径，不加这条约束的话，
+   * 模型有时按 scanDate（到件时间）筛"昨天"，有时按 deliveryTime（派件时间）筛，问法稍微换一下
+   * （单独问 vs 跟别的指标组合问、按日期拆 vs 按供应商拆）锚定字段就会跟着换，导致同一个站点同一个
+   * "昨天"在不同问题里算出不同的基础单量（真实测试踩过：94/97/101/102 四种结果）。
+   * 这个字段只回答"筛选当天范围用哪个字段"，跟窗口计算本身用哪个字段起算是两件事——多数口径两者刚好
+   * 是同一个字段（比如 24H派签的到件日锚点），但概念不同，所以单独声明，不跟 fields 混在一起。
+   */
+  dateAnchorField: string
   /** 涉及工作日/日历推导的才填（周六日不算工作日；不考虑公共假期和周末临时开仓） */
   workday?: string
-  /** 输出格式要求，达标率类直接用 RATE_OUTPUT_SHAPE */
+  /** 输出格式要求，达标率类直接用 RATE_OUTPUT_SHAPE。只有离线评测会渲染它（见 renderMetricDefinition） */
   outputShape?: string
   /**
-   * 填了就不让模型现场写代码，直接用这个函数算（逃生舱——某条指标必须精确、不接受任何波动时用）。
-   * 刻意挂在口径上而不是挂在能力上：这样"某个指标改成代码算"的成本是给这条口径填一个函数，
-   * 不是新建一个能力，否则又退回"每个指标一个能力"的老路。
+   * 判定必须精确、不接受模型现场发挥时填（逃生舱）。填了之后它会作为 `metrics["术语名"](rows)` 注入
+   * analyze_dataset 的代码沙箱：模型现场写的分析代码可以在**任意分组/筛选后的那批行**上调用它——按供应商
+   * 拆、按日期拆、几个指标合成一个综合分，全部在同一份代码里算完，判定本身仍是这个确定性函数，不是模型
+   * 重新发明的公式。刻意挂在口径上而不是挂在能力上：这样"某个指标改成代码算"的成本是给这条口径填一个
+   * 函数，不是新建一个能力，否则又退回"每个指标一个能力"的老路。
+   *
+   * 它**不是**"跳过模型直接出答案"的快捷通道：以前是那样设计的（算整体 → 把逐单判定回写进数据集的一个
+   * 共享列 → 再追问一次按维度拆），结果每个指标都得"算一次 + 拆一次"，多个指标并行时还会互相覆盖那一列，
+   * 一个多指标问题被拆成七八次分析。现在问题永远由模型写代码回答，口径函数只是它手边的一个确定性工具。
+   *
    * 24H派签/2D/3D/4D/11点出仓已经填了（见下面的 computeTimeWindowMet/computeBefore11ExitMet）；
-   * ND（5D及以上）故意没填——窗口小时数由用户问法决定，这个签名拿不到那个数字，继续走模型现场写代码。
+   * ND（5D及以上）故意没填——窗口小时数由用户问法决定，这个签名拿不到那个数字，模型按口径原文自己写。
    */
   compute?: (rows: Record<string, string>[]) => unknown
   /**
@@ -66,15 +89,17 @@ export type BusinessGlossaryTerm = {
   status: 'ready' | 'pending'
 }
 
-/** 把结构化口径拼成交给写代码那个模型的原文 */
-export function renderMetricDefinition(definition: MetricDefinition): string {
+/** 把结构化口径拼成交给写代码那个模型的原文。withOutputShape 只给离线评测用（要逐单比对固定形状）；
+ * 线上问法是自由的，不能让口径里的"必须返回 perRow"去约束一个按供应商拆分的答案。 */
+export function renderMetricDefinition(definition: MetricDefinition, withOutputShape = false): string {
   return [
     `判定规则：${definition.rule}`,
     `必须使用的字段：${definition.fields.join('、')}`,
     `分母：${definition.denominator}`,
     `判定不了（未知）的处理：${definition.unknown}`,
+    `问"今天/昨天/某天/某个日期范围"时，筛选"属于那天"的运单必须用这个字段的日期部分：${definition.dateAnchorField}，不要换用口径里出现的其它时间字段筛选当天范围`,
     ...(definition.workday ? [`工作日规则：${definition.workday}`] : []),
-    ...(definition.outputShape ? [definition.outputShape] : []),
+    ...(withOutputShape && definition.outputShape ? [definition.outputShape] : []),
   ].join('\n')
 }
 
@@ -83,7 +108,7 @@ export function findGlossaryTerm(term: string): BusinessGlossaryTerm | undefined
   return BUSINESS_GLOSSARY.find((t) => t.term === normalized)
 }
 
-/** 有口径的术语才能被 analyze_dataset 的 metricTerm 引用 */
+/** 有口径的术语才能被 analyze_dataset 的 metricTerms 引用 */
 export function findMetricDefinition(term: string | undefined): MetricDefinition | undefined {
   return term ? findGlossaryTerm(term)?.definition : undefined
 }
@@ -95,15 +120,17 @@ const WINDOW_FROM_SCAN_DATE = {
     'scanDate 为空就是判定不了。scanDate 有值但 signDate 为空（还没签收）要看现在是不是已经超过' +
     '"scanDate+这条口径的窗口小时数"这个时间点：还没超过算判定不了（可能还在路上，不能说它错）；' +
     '已经超过算未达标（时效早就过了还没签收，不是"不知道"，是真的没达标）',
+  dateAnchorField: 'scanDate（入站时间，取日期部分当入站日）',
   outputShape: RATE_OUTPUT_SHAPE,
 } as const
 
 /**
  * 以下几个 compute 函数是 24H派签/2D/3D/4D/11点出仓 这几条"公式写死、不接受模型现场发挥"的口径的
- * 确定性实现——填进对应口径的 `compute` 字段后，这条口径直接用这个函数算，模型不参与。
+ * 确定性实现——填进对应口径的 `compute` 字段后，会作为 `metrics["术语名"](rows)` 注入分析代码的沙箱，
+ * 判定由它做，模型只决定"在哪批行上调用、结果怎么拆/合"。
  *
  * ND（5D及以上）没有填：它的窗口小时数 N 由用户问法里的数字决定（问 5D 就是 N=5），`compute` 的
- * 签名只有 `rows`，拿不到 N，没法在这里写成一个固定函数——继续走模型现场写代码。
+ * 签名只有 `rows`，拿不到 N，没法在这里写成一个固定函数——模型按口径原文现场写。
  *
  * **24H派签/11点出仓必须跟生产"24小时派签率告警"/"11点出仓率告警（滞留告警）"用同一套判定——
  * 直接复用它们的判定原语（isDispatch24hMet/isBefore11Exit），不是另起一套自己猜的逻辑。**
@@ -145,6 +172,35 @@ function computeTimeWindowMet(rows: Record<string, string>[], windowHours: numbe
       continue
     }
     const deadlineMs = iMileStrToMs(start) + windowHours * 3_600_000
+    perRow[waybillNo] = end ? (iMileStrToMs(end) <= deadlineMs ? 'Y' : 'N') : now > deadlineMs ? 'N' : ''
+  }
+  return buildRateResult(perRow)
+}
+
+/** 'YYYY-MM-DD' 加一天（纯日历运算，不涉及时区——入站/签收时间本来就都是墨尔本本地时间字符串） */
+function nextCalendarDay(day: string): string {
+  return new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)
+}
+
+/**
+ * 本地件次日签收：只统计 clientCodeBrand==='local' 的运单（其它运单不进 perRow，也就不进分母）；
+ * 入站日 D 取 scanDate 的日期部分，截止点是 D 次日的 23:59:59（日历日，不是滚动 24 小时——
+ * 周一 23:00 入站、周二 22:00 签收是达标的）。没签收时跟 2D/3D/4D 同一约定：截止点过了才算未达标，
+ * 还没到就是判定不了（可能还在路上）。
+ */
+function computeLocalNextDaySigned(rows: Record<string, string>[]) {
+  const perRow: Record<string, 'Y' | 'N' | ''> = {}
+  const now = Date.now()
+  for (const row of rows) {
+    const waybillNo = row.waybillNo?.trim()
+    if (!waybillNo || row.clientCodeBrand?.trim() !== 'local') continue
+    const scan = row.scanDate?.trim()
+    if (!scan) {
+      perRow[waybillNo] = '' // 连入站日都没有，算不出截止点，真判定不了
+      continue
+    }
+    const deadlineMs = iMileStrToMs(`${nextCalendarDay(scan.slice(0, 10))} 23:59:59`)
+    const end = row.signDate?.trim()
     perRow[waybillNo] = end ? (iMileStrToMs(end) <= deadlineMs ? 'Y' : 'N') : now > deadlineMs ? 'N' : ''
   }
   return buildRateResult(perRow)
@@ -218,8 +274,8 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     term: '24H派签',
     description:
       '跟生产"24小时派签率告警"同一套口径（不是简单的"签收减派件<=24小时"），按这条口径对 centerWaybillQuery ' +
-      '取到的明细调用 analyze_dataset 统计；已经填了 compute（见 vendorAnalysis/dispatch24hAggregate.ts 的 ' +
-      'isDispatch24hMet），这条口径不会再丢给模型现场写代码算。',
+      '取到的明细调用 analyze_dataset 统计；判定由 compute（见 vendorAnalysis/dispatch24hAggregate.ts 的 ' +
+      'isDispatch24hMet）做，分析代码里直接调用它，不会让模型自己发明判定公式。',
     definition: {
       rule:
         '窗口按到件日 D（scanDate 的日期部分）定：D 的次日能派送（派送日历，默认排周末）→ 窗口是' +
@@ -236,6 +292,7 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
       ],
       denominator: '达标数 + 未达标数，不含判定不了的',
       unknown: 'scanDate 或 dispatchStationTz 任一为空，没法定窗口规则，才算判定不了；deliveryTime/signDate 为空不算判定不了，按上面的规则直接出 Y/N',
+      dateAnchorField: 'scanDate（入站时间，取日期部分当到件日 D）',
       outputShape: RATE_OUTPUT_SHAPE,
       compute: computeDispatch24hMet,
     },
@@ -279,6 +336,30 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     status: 'ready',
   },
   {
+    term: '本地件次日签收',
+    description:
+      '本地件（clientCodeBrand 为 "local"）入站后，次日 23:59:59 之前签收。按入站日期的日历日算，不是"入站后 24 小时内"，' +
+      '也不是派件时间起算。用户说"本地件次日签收率/次日达"指的就是它；只统计本地件，其它包裹不参与。',
+    definition: {
+      rule:
+        '入站日 D 取 scanDate 的日期部分；截止点是 D 的次日 23:59:59（墨尔本时间，日历日，不是滚动 24 小时）。' +
+        'signDate <= 截止点算达标，晚于截止点算未达标。只统计 clientCodeBrand 等于 "local" 的运单',
+      fields: [
+        'clientCodeBrand（"local" 才是本地件）',
+        'scanDate（入站时间，墨尔本本地时间，取日期部分当入站日）',
+        'signDate（签收时间，墨尔本本地时间）',
+      ],
+      denominator: '本地件中的达标数 + 未达标数，不含判定不了的；非本地件不参与统计',
+      unknown:
+        'scanDate 为空就是判定不了。scanDate 有值但 signDate 为空（还没签收）：现在已经超过截止点算未达标，还没超过算判定不了（可能还在路上）',
+      dateAnchorField: 'scanDate（入站时间，取日期部分当入站日 D）',
+      outputShape: RATE_OUTPUT_SHAPE,
+      compute: computeLocalNextDaySigned,
+    },
+    relatedCapabilityIds: ['centerWaybillQuery'],
+    status: 'ready',
+  },
+  {
     term: 'ND（5D及以上）',
     description: '"N 天时效"的通用口径，跟 2D/3D/4D 完全同一套公式，只是窗口换成 N × 24 小时；N 由用户的问法决定。',
     definition: {
@@ -295,8 +376,8 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     term: '11点出仓',
     description:
       '跟生产"11点出仓率告警（滞留告警）"同一套口径：到件之后的第一个工作日 11 点前是否已派件。按这条口径对 ' +
-      'centerWaybillQuery 取到的明细调用 analyze_dataset 统计；已经填了 compute（见 imile/before11Exit.ts ' +
-      '的 computeBefore11ThresholdMs/isBefore11Exit），这条口径不会再丢给模型现场写代码算。',
+      'centerWaybillQuery 取到的明细调用 analyze_dataset 统计；判定由 compute（见 imile/before11Exit.ts ' +
+      '的 computeBefore11ThresholdMs/isBefore11Exit）做，分析代码里直接调用它，不会让模型自己发明判定公式。',
     definition: {
       rule:
         '到件日 D 取 firstDsArriveDate 的日期部分（前 10 个字符）；出仓日 O 是 D 之后的第一个工作日（派件站点' +
@@ -310,6 +391,7 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
       denominator: '达标数 + 未达标数，不含判定不了的',
       unknown: 'firstDsArriveDate 或 dispatchStationTz 任一为空，没法确定出仓截止时刻，才算判定不了；deliveryTime 为空不算判定不了，直接算未达标',
       workday: '周六、周日不是工作日，要继续往后找；不考虑公共假期和周末临时开仓。所以周一到周四到件，O = 次日；周五、周六、周日到件，O = 下周一',
+      dateAnchorField: 'firstDsArriveDate（DS首次到件时间，取日期部分当到件日 D）',
       outputShape: RATE_OUTPUT_SHAPE,
       compute: computeBefore11ExitMet,
     },
@@ -320,7 +402,10 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     term: '滞留',
     description:
       '站点在仓、按滞留天数区间统计的未妥投运单（催派口径，不是库内丢失异常判定）。问几天区间的滞留件用 stagnantWaybill 能力，' +
-      '比如"3到6天滞留"就是 minDays=3、maxDays=6；"7天以上滞留"就是 minDays=7、不传 maxDays。',
+      '比如"3到6天滞留"就是 minDays=3、maxDays=6；"7天以上滞留"就是 minDays=7、不传 maxDays。' +
+      '**这是"当前库存快照"指标，没有按某一天过滤的维度**（stagnantWaybill 能力只接受 minDays/maxDays，没有日期范围参数）：' +
+      '问法里如果带了"昨天/今天/某天"这类日期限定词，不能悄悄按入库日期二次过滤后却不说明——要在回答里明确说清楚' +
+      '"滞留本身是当前快照，下面统计的是当前全部滞留件"，日期限定词最多只能当成"入库日期分布"的背景参考维度。',
     relatedCapabilityIds: ['stagnantWaybill'],
     status: 'ready',
   },
@@ -328,7 +413,12 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     term: '长尾单',
     description:
       '站点在仓、按入库日期算超过一定天数还没处理完的运单。问多少天以上算长尾单用 longTailOrders 能力，' +
-      'minDays 必填，不传 maxDays 表示"大于等于 minDays 天"；这个能力只返回运单号，要看明细需要再调 centerWaybillQuery。',
+      'minDays 必填，不传 maxDays 表示"大于等于 minDays 天"；这个能力只返回运单号，要看明细需要再调 centerWaybillQuery。' +
+      '**这也是"当前库存快照"指标，没有按某一天过滤的维度**（minDays/maxDays 算的是"距今天还在仓里多少天"，不是' +
+      '"哪天入库的"）：问法里如果带了"昨天/今天/某天"这类日期限定词，不能把 longTailOrders 结果再按入库日期二次' +
+      '过滤后当成"那天的长尾单"回答——这样筛出来的样本跟"长尾"这个概念本身对不上（入库才一天的单几乎不可能命中' +
+      '长尾的天数门槛）。遇到这种问法要明确告诉用户"长尾单是当前快照，不支持按天筛选"，并确认对方真正想问的是' +
+      '当前快照还是别的东西（比如"某天入库、后来处理超时的单"是另一件事，不叫长尾单）。',
     relatedCapabilityIds: ['longTailOrders', 'centerWaybillQuery'],
     status: 'ready',
   },

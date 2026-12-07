@@ -7,9 +7,14 @@ const MAX_CONTEXT_MESSAGES = 24
  * 能力/数据集有哪些字段"——追问"数据哪来的"时有据可查，不会答出跟上一轮脱节的内容 */
 function formatMessageForLlm(message: ChatMessage): ChatMessage {
   if (!message.metadata) return { role: message.role, content: message.content }
-  const { capabilityIds, datasetFields } = message.metadata
+  const { capabilityIds, datasetFields, datasetTitles, analysisDatasetIds } = message.metadata
+  const analysisIds = new Set(analysisDatasetIds)
   const datasetTrace = Object.entries(datasetFields)
-    .map(([datasetId, fields]) => `数据集${datasetId} 字段=[${fields.join('、') || '无'}]`)
+    .map(([datasetId, fields]) => {
+      const title = datasetTitles?.[datasetId]
+      const label = [analysisIds.has(datasetId) ? '分析结果' : '', title ?? ''].filter(Boolean).join('：')
+      return `数据集${datasetId}${label ? `（${label}）` : ''} 字段=[${fields.join('、') || '无'}]`
+    })
     .join('；')
   const trace = `[溯源：本轮调用的能力=${capabilityIds.join('、') || '无'}${datasetTrace ? `；${datasetTrace}` : ''}]`
   return { role: message.role, content: `${message.content}\n\n${trace}` }

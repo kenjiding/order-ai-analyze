@@ -32,6 +32,7 @@ import { purgeOldPushEngagementData } from '../feishu/pushEngagementRetention'
 import { purgeOldChaseDispatchShareSnapshots } from '../feishu/chaseDispatchShareSnapshot'
 import { purgeOldDispatchAlarmShareSnapshots } from '../feishu/dispatchAlarmShareSnapshot'
 import { purgeOldDriverMapWaybillPoints } from '../driverMap/driverMapPointsQuery'
+import { purgeOldDatasetCacheFiles } from '../aiAnalysis/core/datasetDiskStore'
 import { purgeOldAiExportFiles } from '../aiAnalysis/core/datasetExport'
 import { runImileTokenHealthCheck } from '../imile/tokenHealthCheck'
 import {
@@ -255,6 +256,12 @@ export function startJobScheduler(): { stop: () => void } {
         if (purged > 0) console.log(`[scheduler/ai-export-retention] 已清理 ${purged} 个过期的 AI 分析导出文件`)
       } catch (err) {
         console.error('[scheduler/ai-export-retention] 清理异常:', err)
+      }
+      try {
+        const purged = await purgeOldDatasetCacheFiles()
+        if (purged > 0) console.log(`[scheduler/ai-dataset-cache-retention] 已清理 ${purged} 个过期的 AI 分析数据集缓存文件`)
+      } catch (err) {
+        console.error('[scheduler/ai-dataset-cache-retention] 清理异常:', err)
       }
     },
     { timezone: INBOUND_INDEX_ADELAIDE_TZ },

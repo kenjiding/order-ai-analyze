@@ -257,7 +257,11 @@ export function isImileTokenExpiredFailure(failure: ImileBusinessFailure): boole
 
 export function isRetryableBusyFailure(failure: ImileBusinessFailure): boolean {
   if (failure.code === '44882') return true
-  return /system is busy/i.test(failure.message) || /系统繁忙/.test(failure.message)
+  if (/system is busy/i.test(failure.message) || /系统繁忙/.test(failure.message)) return true
+  // 异步导出任务"同一账号/站点同时只能跑一个"的上游限制：iMile 自己的措辞就是"请稍等"，
+  // 跟"系统繁忙"是同一类"等一下就好"的信号，按同一套退避重试处理（真实线上问题：上一次分析被用户
+  // 暂停后，iMile 侧那个导出任务还在独立跑着，下一次请求撞上这个限制直接报错，没有任何重试）。
+  return /task in progress/i.test(failure.message)
 }
 
 /** 站点数据权限由 iMile 接口自己管控，不是本系统能绕过或臆测的：HTTP 401，或业务失败文案里

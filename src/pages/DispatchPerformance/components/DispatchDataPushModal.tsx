@@ -256,6 +256,12 @@ export function DispatchDataPushModal({
     [pushableSuppliers, selectedSupplierKeySet],
   )
 
+  // 合并排名只在勾选的供应商之间排，未勾选的不入池
+  const mergedRankingPool = useMemo(
+    () => rankDispatchSuppliers(previewSuppliers.map(toDispatchRankingInput), rankingWeights),
+    [previewSuppliers, rankingWeights],
+  )
+
   const eligibleSupplierKeys = useMemo(
     () => pushableSuppliers.filter((s) => hasTargetMap.get(s.supplierKey)).map((s) => s.supplierKey),
     [pushableSuppliers, hasTargetMap],
@@ -461,8 +467,8 @@ export function DispatchDataPushModal({
           {pushMode === 'merged' ? (
             <>
               <DispatchPushMergedRankingTable
-                suppliers={pushableSuppliers}
-                rankingPool={rankingPool}
+                suppliers={previewSuppliers}
+                rankingPool={mergedRankingPool}
                 metricKeys={selectedMetricKeys}
                 dayCount={dayCount}
                 weights={rankingWeights}

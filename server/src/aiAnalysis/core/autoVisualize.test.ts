@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { extractRowsLabels, pickChartableRows, tryExtractChartableRows, tryExtractSheets } from './autoVisualize'
+import { extractExportableRows, extractRowsLabels, pickChartableRows, tryExtractChartableRows, tryExtractSheets } from './autoVisualize'
 import type { CollectedCapabilityResult } from './capability'
 
 test('tryExtractSheets：按 codeGenReducer 规则 10 的 sheets 契约取出多张表，字段标签退回原始字段名兜底', () => {
@@ -195,4 +195,26 @@ test('extractRowsLabels：模型没按约定带 rowsLabels，或者结果压根�
   assert.deepEqual(extractRowsLabels({ rows: [] }), {})
   assert.deepEqual(extractRowsLabels(42), {})
   assert.deepEqual(extractRowsLabels(null), {})
+})
+
+test('extractExportableRows：任何形状的分析结果都能导出——单行汇总、单个对象、一批对象、带 rows 的对象各有归宿', () => {
+  // 以前只有"≥2 行可比较的表"才登记成数据集，下面这几种全是 undefined，用户说"导出分析数据"时它们不存在
+  assert.deepEqual(extractExportableRows({ met: 8, unmet: 2, total: 10, rate: 0.8, rowsLabels: { met: '达标数' } }), {
+    rows: [{ met: 8, unmet: 2, total: 10, rate: 0.8 }],
+    labels: { met: '达标数' },
+  })
+  assert.deepEqual(extractExportableRows({ rows: [{ vendor: 'V1', rate: 0.9 }], rowsLabels: { vendor: '供应商' } }), {
+    rows: [{ vendor: 'V1', rate: 0.9 }],
+    labels: { vendor: '供应商' },
+  })
+  assert.deepEqual(extractExportableRows([{ a: 1 }])?.rows, [{ a: 1 }])
+  assert.deepEqual(extractExportableRows({ byVendor: { V1: { rate: 1 }, V2: { rate: 0 } } })?.rows.length, 2, '像表格的照旧走原来的结构探测')
+})
+
+test('extractExportableRows：标量/空结果没有表可导出，返回 undefined 而不是编一行', () => {
+  assert.equal(extractExportableRows(42), undefined)
+  assert.equal(extractExportableRows('一句话结论'), undefined)
+  assert.equal(extractExportableRows(null), undefined)
+  assert.equal(extractExportableRows([]), undefined)
+  assert.equal(extractExportableRows({ rowsLabels: { a: 'A' } }), undefined)
 })

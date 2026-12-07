@@ -386,7 +386,7 @@
     "metricsSectionDesc": "Choose which fields appear in the pushed image, all selected by default",
     "supplierSectionTitle": "Suppliers to push",
     "supplierSectionDesc": "Only suppliers with volume in this range are listed; those without a Webhook/Feishu group are greyed out until configured",
-    "supplierSectionDescMerged": "This selects who receives the merged ranking image; the ranking image itself always covers every supplier with volume in this range, regardless of this selection",
+    "supplierSectionDescMerged": "Selected suppliers are ranked together and receive the merged ranking image; unselected suppliers are not ranked",
     "noTargetTooltip": "This supplier has no push target (Webhook or Feishu chat_id) configured",
     "rankValue": "Rank {{rank}}",
     "scoreUnit": "pts",

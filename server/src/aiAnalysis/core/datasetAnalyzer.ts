@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { runCodeGenReducer, type CodeGenReducerResult } from '../codeGenReducer'
 import { renderMetricDefinition, type MetricDefinition } from './businessGlossary'
 import { assertWithinDatasetLimit } from './datasetLimits'
+import { DATASET_CACHE_IDLE_TTL_MS, DATASET_CACHE_MAX_AGE_MS, readDatasetFromDisk, writeDatasetToDisk } from './datasetDiskStore'
+import { acquireLargeDatasetSlot, releaseLargeDatasetSlot } from './largeDatasetLimiter'
 import { createShortTermCache } from './shortTermCache'
 
 /**
@@ -12,13 +14,22 @@ import { createShortTermCache } from './shortTermCache'
  * 这样用户下一轮追问引用上一轮的 datasetId、或者 job 恢复 checkpoint 时落到了别的 worker，
  * 也还能拿到数据——生产是多核 cluster，只靠进程内 Map 的话追问必然"刚查过的又要重查"。
  *
- * 为什么只共享小数据集：orchestrator.ts 的 MAX_CACHEABLE_DATASET_ROWS 那段注释有实测结论——
- * 10 万行 JSON.stringify 要阻塞事件循环约 240ms、产生 90MB 字符串，还会一条就吃掉 Redis maxmemory
- * 的大半触发 allkeys-lru 把别的缓存全冲掉。大数据集继续只放进程内，跨 run 拿不到时
- * analyzeDataset 会返回"数据集已过期或不存在，请先重新调用对应的数据源获取数据"，模型能据此自纠。
+ * 为什么 Redis 只共享小数据集：大数据集一条就吃掉 Redis maxmemory 的大半触发 allkeys-lru 冲掉别的缓存，
+ * 实测 20 万行 × 80 列的 JSON 字符串已超过 V8 单字符串上限（直接抛错）。大数据集（> MAX_SHAREABLE_DATASET_ROWS）
+ * 改为流式落盘（datasetDiskStore.ts，gzip NDJSON）：写盘成功后这份数据在堆里只按"空闲 TTL"留存
+ * （DISK_BACKED_IDLE_TTL_MS，每次读取续命），不再像以前那样固定占满 10 分钟；过了空闲期被清出堆，
+ * 之后追问由 hydrateDatasets / analyzeDataset 从磁盘补水。写盘还没成功（或失败）的大数据集仍按 10 分钟
+ * 固定 TTL 留在堆里，不会因为落盘问题丢数据。盘上也没有时 analyzeDataset 返回"数据集已过期或不存在，
+ * 请先重新调用对应的数据源获取数据"，模型能据此自纠。
  */
 const DATASET_TTL_MS = 10 * 60 * 1000
 const MAX_SHAREABLE_DATASET_ROWS = 10_000
+/** 已落盘的大数据集在堆里的空闲留存时间：一次 run 内各步骤（LLM 调用/codegen）之间的间隔远小于它，
+ * 每次读取都会续命；run 结束后无人再读，3 分钟后清出堆，把大对象还给 GC */
+const DISK_BACKED_IDLE_TTL_MS = 3 * 60 * 1000
+
+/** 数据集的出处：产出它的能力 id */
+export type DatasetProvenance = { producedBy: string }
 
 /** 一张独立成表的清单——对应 codeGenReducer.ts 系统提示规则 10 的 sheets 契约，导出时一张表一个 sheet */
 export type DatasetSheet = { name: string; rows: Record<string, string>[]; fieldDescriptions: Record<string, string> }
@@ -27,18 +38,50 @@ type DatasetEntry = {
   rows: Record<string, string>[]
   fieldDescriptions: Record<string, string>
   cachedAt: number
+  /** 磁盘上已有这份数据的副本（写盘成功才置 true）：堆里的留存因此可以缩短成空闲 TTL，过期后能从盘补水 */
+  diskBacked?: boolean
   /** 只有模型按 sheets 契约产出多表结果时才有：rows/fieldDescriptions 是这些表摊平后的兜底视图
    * （给 analyze_dataset/$datasetColumn 这类"按单一扁平表工作"的通用机制继续用），sheets 才是
    * 真正的分表结构，只有 datasetExport.ts 关心它、按表渲染成多个 xlsx sheet。 */
   sheets?: DatasetSheet[]
+  /** 这份数据集产自哪个能力——记在数据集自己身上，而不是记在某个 run 内的旁挂数组里。
+   * 这是"跨轮追问/跨 worker 还认得出权威来源列"的根据：数据集本身会被 hydrateDatasets 从 Redis
+   * 补水回来，provenance 跟着一起回来，不需要在 messages.metadata、checkpoint、run 内映射表三个
+   * 地方各自重建一遍同一个事实。analyze_dataset / join_datasets 产出的派生数据集没有 provenance：
+   * 它们不是任何标识的权威来源（codegen 可以任意改写值、inner join 会丢行），这个字段留空。 */
+  provenance?: DatasetProvenance
 }
 const datasets = new Map<string, DatasetEntry>()
-const sharedDatasets = createShortTermCache<DatasetEntry>({ namespace: 'dataset', ttlMs: DATASET_TTL_MS })
+const sharedDatasets = createShortTermCache<DatasetEntry>({ namespace: 'dataset', ttlMs: DATASET_CACHE_IDLE_TTL_MS })
+
+function ttlOf(entry: DatasetEntry): number {
+  return entry.diskBacked ? DISK_BACKED_IDLE_TTL_MS : DATASET_TTL_MS
+}
 
 function pruneExpired(now: number): void {
   for (const [id, entry] of datasets) {
-    if (now - entry.cachedAt > DATASET_TTL_MS) datasets.delete(id)
+    if (now - entry.cachedAt > ttlOf(entry)) datasets.delete(id)
   }
+}
+
+// 过期清理以前只在登记新数据集时才跑：worker 之后没人登记新的，过期的大数据集就一直占着堆。
+// 定时扫一遍，让"空闲 3 分钟"真正把内存还给 GC；unref 保证不会因为这个定时器阻止进程退出
+setInterval(() => pruneExpired(Date.now()), 60_000).unref()
+
+/** 登记后异步共享：小数据集进 Redis，大数据集落盘。都不 await——本 run 的读取走进程内 Map，
+ * 共享副本只给"下一轮/别的 worker"用；两条路径内部都自己捕获并记日志，不会把异常漏出来 */
+function shareDataset(datasetId: string, entry: DatasetEntry): void {
+  if (entry.rows.length <= MAX_SHAREABLE_DATASET_ROWS) {
+    void sharedDatasets.set(datasetId, entry)
+    return
+  }
+  const { rows, fieldDescriptions, sheets, provenance } = entry
+  writeDatasetToDisk(datasetId, { rows, meta: { fieldDescriptions, sheets, provenance } }).then(
+    () => {
+      entry.diskBacked = true // 此后堆里按空闲 TTL 留存
+    },
+    (err) => console.error(`[datasetAnalyzer] 数据集 ${datasetId}（${rows.length} 行）落盘失败，仅保留在进程内`, err),
+  )
 }
 
 /**
@@ -58,15 +101,19 @@ export function fillMissingFieldDescriptions(rows: Record<string, string>[], fie
   return merged
 }
 
-export function registerDataset(rows: Record<string, string>[], fieldDescriptions: Record<string, string>, now = Date.now()): string {
+export function registerDataset(
+  rows: Record<string, string>[],
+  fieldDescriptions: Record<string, string>,
+  /** 能力直接返回的数据集才有出处；codegen/join 产出的派生数据集不传（见 DatasetEntry.provenance） */
+  provenance?: DatasetProvenance,
+  now = Date.now(),
+): string {
   assertWithinDatasetLimit(rows.length)
   pruneExpired(now)
   const datasetId = randomUUID()
-  const entry: DatasetEntry = { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now }
+  const entry: DatasetEntry = { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now, provenance }
   datasets.set(datasetId, entry)
-  // 不 await：本 run 的读取都走进程内 Map，Redis 这一份只给"下一轮/别的 worker"用；
-  // shortTermCache.set 内部已经捕获并记日志，不会把异常漏出来
-  if (rows.length <= MAX_SHAREABLE_DATASET_ROWS) void sharedDatasets.set(datasetId, entry)
+  shareDataset(datasetId, entry)
   return datasetId
 }
 
@@ -84,7 +131,7 @@ export function registerMultiSheetDataset(sheets: DatasetSheet[], now = Date.now
   const fieldDescriptions = fillMissingFieldDescriptions(rows, Object.assign({}, ...sheets.map((sheet) => sheet.fieldDescriptions)))
   const entry: DatasetEntry = { rows, fieldDescriptions, sheets, cachedAt: now }
   datasets.set(datasetId, entry)
-  if (rows.length <= MAX_SHAREABLE_DATASET_ROWS) void sharedDatasets.set(datasetId, entry)
+  shareDataset(datasetId, entry)
   return datasetId
 }
 
@@ -98,10 +145,40 @@ export async function hydrateDatasets(datasetIds: readonly string[], now = Date.
   if (!missing.length) return 0
   const found = await sharedDatasets.mget(missing)
   for (const [datasetId, entry] of found) {
+    // Redis 里存的是登记时的整份 entry，其 cachedAt 就是落盘/登记时间（getex 续命只续 key 的 TTL，不改值）：
+    // 满绝对期限的一律当没有，跟磁盘侧同一个新鲜度上限，滑动续命不能把旧快照越用越旧
+    if (now - entry.cachedAt > DATASET_CACHE_MAX_AGE_MS) {
+      found.delete(datasetId)
+      continue
+    }
     // cachedAt 按补水时间算：Redis 侧 getex 本身就是读到即续命的滑动 TTL，两边语义保持一致
     datasets.set(datasetId, { ...entry, cachedAt: now })
   }
-  return found.size
+  // Redis 没有的再找盘上的（大数据集）。磁盘读取串行且受并发闸限制：每份都是几十万行的 parse，并发读只会把堆峰值叠高
+  let fromDisk = 0
+  for (const datasetId of missing) {
+    if (found.has(datasetId)) continue
+    // 补水一份大数据集会把堆涨回 1GB 级，跟取数共用同一道并发闸；slot 只包住磁盘读取，不会跟
+    // orchestrator 里"取数时持有的 slot"嵌套（hydrate 都在取数之外调用），不存在互相等待
+    await acquireLargeDatasetSlot()
+    let payload: Awaited<ReturnType<typeof readDatasetFromDisk>>
+    try {
+      payload = await readDatasetFromDisk(datasetId)
+    } finally {
+      releaseLargeDatasetSlot()
+    }
+    if (!payload) continue
+    datasets.set(datasetId, {
+      rows: payload.rows,
+      fieldDescriptions: payload.meta.fieldDescriptions,
+      sheets: payload.meta.sheets as DatasetSheet[] | undefined,
+      provenance: payload.meta.provenance as DatasetProvenance | undefined,
+      cachedAt: now,
+      diskBacked: true,
+    })
+    fromDisk += 1
+  }
+  return found.size + fromDisk
 }
 
 export type DatasetDescription = {
@@ -121,10 +198,11 @@ export function describeDataset(datasetId: string, now = Date.now()): DatasetDes
 function getDataset(datasetId: string, now = Date.now()): DatasetEntry | undefined {
   const entry = datasets.get(datasetId)
   if (!entry) return undefined
-  if (now - entry.cachedAt > DATASET_TTL_MS) {
+  if (now - entry.cachedAt > ttlOf(entry)) {
     datasets.delete(datasetId)
     return undefined
   }
+  if (entry.diskBacked) entry.cachedAt = now // 空闲 TTL：读到即续命，run 内各步骤之间不会被清出堆
   return entry
 }
 
@@ -160,75 +238,59 @@ export function getDatasetSheets(datasetId: string, now = Date.now()): DatasetSh
   return getDataset(datasetId, now)?.sheets
 }
 
+/** 这份数据集产自哪个能力——只要数据集还在有效期内就读得到，不区分是本轮登记的
+ * 还是上一轮（甚至别的 worker）登记后被 hydrateDatasets 补水回来的。 */
+export function getDatasetProvenance(datasetId: string, now = Date.now()): DatasetProvenance | undefined {
+  return getDataset(datasetId, now)?.provenance
+}
+
 export type AnalyzeDatasetResult =
   /** code 是实际算出这个结果的那段代码，往上带给调用方留档（见 codeGenReducer.ts 的 CodeGenReducerResult） */
-  | { ok: true; result: unknown; code: string; computedField?: string }
+  | { ok: true; result: unknown; code: string }
   | { ok: false; error: string; missingFields?: string[] }
 
-/**
- * compute 算出的 perRow（{运单号: 'Y'|'N'|''}）回写进这份数据集的每一行，让"要不要按某个维度拆分"
- * 这件事可以留给后续一次开放式 analyze_dataset（不填 metricTerm）用这个字段分组统计——判定结果已经
- * 算好了，不需要也不该让模型重新发明一遍口径，只是统计维度模型可以自己定（按供应商/站点/日期…）。
- * 没有这一步的话，口径类问法只能回答整体汇总，回答不了"各供应商分别是多少"这类问法（真实反馈：
- * 问"ADL DS 各供应商 11点出仓率"只拿到整体 98.81%，答不出按供应商拆分）。
- */
-const METRIC_VERDICT_FIELD = 'metricVerdict'
-
-function isRateResult(value: unknown): value is { perRow: Record<string, string> } {
-  return typeof value === 'object' && value !== null && 'perRow' in value && typeof (value as { perRow: unknown }).perRow === 'object'
-}
-
-/**
- * 答案本该是跟输入行数无关的小结果，不能因为"答案里顺手打包了每一行的判定"就跟着数据集等比例变大——
- * 30 万行的数据集，compute/codegen 两条路径按 RATE_OUTPUT_SHAPE 的约定都会算出一个带全量 perRow 的
- * 对象，这个 perRow 回写进数据集当 metricVerdict 之后就该从"要交给模型看的答案"里去掉：模型回答
- * "整体是多少"不需要看每一单，回答"按供应商拆分"靠的是服务端沙箱再按 metricVerdict 分组算，同样不
- * 经过模型的上下文——perRow 唯一的消费者是这个函数自己（回写用）和 metricEval 的离线逐单核对（那边
- * 直接调 runCodeGenReducer，不经过这个函数，不受影响）。
- *
- * 在 compute 和模型现场写代码（codegen）两条路径算完之后统一做这一步，不是分别在两条路径里各补一次
- * ——两条路径共用同一份 RATE_OUTPUT_SHAPE 输出约定，"答案该砍掉 perRow"也该是同一条规则管，不能一条
- * 路径改了、另一条还在裸传全量。
- */
-function finalizeAnalyzedResult(entry: DatasetEntry, result: unknown): { result: unknown; computedField?: string } {
-  if (!isRateResult(result)) return { result }
-  for (const row of entry.rows) row[METRIC_VERDICT_FIELD] = result.perRow[row.waybillNo?.trim() ?? ''] ?? ''
-  entry.fieldDescriptions[METRIC_VERDICT_FIELD] =
-    '刚才这次 analyze_dataset 按口径算出的逐单判定（"Y"达标/"N"未达标/""判定不了）——只对最近一次算的那条口径有效，' +
-    '换一条口径会被覆盖。要按某个维度（供应商/站点/日期…）拆分这个达标率，直接拿这个字段分组统计，不要重新推导判定规则。'
-  const { perRow, ...resultWithoutPerRow } = result as { perRow: Record<string, string> } & Record<string, unknown>
-  return { result: resultWithoutPerRow, computedField: METRIC_VERDICT_FIELD }
-}
+/** 这次分析用到的一条已登记口径：术语名 + 口径定义（有 compute 的会作为 metrics[术语名] 注入沙箱） */
+export type AnalyzeMetric = { term: string; definition: MetricDefinition }
 
 /** 核心层唯一的"对数据集做开放式分析"入口，内部直接复用现有、不用改的 runCodeGenReducer */
 export async function analyzeDataset(
-  datasetId: string,
+  /** 一份或多份数据集。多份时由生成的代码自己决定怎么放在一起算（拼接/按字段对齐/先筛后合），
+   *  调用层不提供"合并""透视"这类算子——那会退回"每来一种问法就加一个算子"的枚举老路 */
+  datasetIds: readonly string[],
   question: string,
   emit?: (label: string) => Promise<void>,
-  /** 已登记业务口径：有口径就必须按口径算，没有才是开放式问法 */
-  metricDefinition?: MetricDefinition,
+  /** 这次问题涉及的已登记口径（可以好几条）。有口径就必须按口径算，没有才是开放式问法。
+   *  问题永远由生成的代码回答——口径函数只是代码手边的确定性工具，不是"跳过模型直接出整体数字"的捷径：
+   *  捷径回答不了"按供应商拆""几个指标合成一个分"，逼着调用方一个指标拆成好几次分析 */
+  metrics: readonly AnalyzeMetric[] = [],
 ): Promise<AnalyzeDatasetResult> {
-  const entry = getDataset(datasetId)
-  if (!entry) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
-
-  let rawResult: unknown
-  let code = ''
-  if (metricDefinition?.compute) {
-    // 口径填了 compute：直接用这个确定性函数算，模型不参与，不打 LLM
-    rawResult = metricDefinition.compute(entry.rows)
-  } else {
-    const generated: CodeGenReducerResult = await runCodeGenReducer(
-      question,
-      entry.rows,
-      entry.fieldDescriptions,
-      emit,
-      metricDefinition ? renderMetricDefinition(metricDefinition) : undefined,
-    )
-    if (!generated.ok) return { ok: false, error: generated.error, missingFields: generated.missingFields }
-    rawResult = generated.result
-    code = generated.code
+  if (!datasetIds.length) return { ok: false, error: '至少要传一个 datasetId' }
+  // 已落盘的大数据集可能已被清出堆（空闲 TTL），先尝试从盘/Redis 补水再判定缺失
+  await hydrateDatasets(datasetIds)
+  const entries: DatasetEntry[] = []
+  const missing: string[] = []
+  for (const datasetId of datasetIds) {
+    const entry = getDataset(datasetId)
+    if (entry) entries.push(entry)
+    else missing.push(datasetId)
   }
+  if (missing.length) {
+    return { ok: false, error: `这些数据集已过期或不存在：${missing.join('、')}。请先重新调用对应的数据源获取数据` }
+  }
+  // 沙箱/提示词里的数据集名按传入顺序定成 d1、d2…：模型在代码里写 datasets.d1，报缺字段时也按这个名字回话
+  const datasets = Object.fromEntries(
+    entries.map((entry, i) => [
+      `d${i + 1}`,
+      { rows: entry.rows, fieldDescriptions: entry.fieldDescriptions, producedBy: entry.provenance?.producedBy },
+    ]),
+  )
 
-  const { result, computedField } = finalizeAnalyzedResult(entry, rawResult)
-  return { ok: true, result, code, computedField }
+  const generated: CodeGenReducerResult = await runCodeGenReducer(
+    question,
+    datasets,
+    emit,
+    metrics.map(({ term, definition }) => ({ term, definition: renderMetricDefinition(definition), compute: definition.compute })),
+  )
+  if (!generated.ok) return { ok: false, error: generated.error, missingFields: generated.missingFields }
+  return { ok: true, result: generated.result, code: generated.code }
 }

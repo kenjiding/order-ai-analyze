@@ -5,8 +5,17 @@ import type { ChatMessageMetadata } from './types'
 export function deriveMessageMetadata(results: CollectedCapabilityResult[]): ChatMessageMetadata | undefined {
   if (!results.length) return undefined
   const datasetFields: Record<string, string[]> = {}
+  const datasetTitles: Record<string, string> = {}
   for (const result of results) {
-    if (result.datasetId) datasetFields[result.datasetId] = result.fields ?? []
+    if (!result.datasetId) continue
+    datasetFields[result.datasetId] = result.fields ?? []
+    if (result.datasetTitle) datasetTitles[result.datasetId] = result.datasetTitle
   }
-  return { capabilityIds: [...new Set(results.map((r) => r.capabilityId))], datasetFields }
+  const analysisDatasetIds = [...new Set(results.filter((r) => r.computedBy === 'codegen' && r.datasetId).map((r) => r.datasetId as string))]
+  return {
+    capabilityIds: [...new Set(results.map((r) => r.capabilityId))],
+    datasetFields,
+    ...(Object.keys(datasetTitles).length ? { datasetTitles } : {}),
+    ...(analysisDatasetIds.length ? { analysisDatasetIds } : {}),
+  }
 }

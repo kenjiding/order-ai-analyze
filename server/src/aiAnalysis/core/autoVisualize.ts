@@ -125,6 +125,26 @@ export function toStringRows(items: Array<Record<string, unknown>>): Record<stri
 }
 
 /**
+ * 纯函数：把一次分析的结果变成"能导出的表"——跟 tryExtractChartableRows（要不要画图）是两个问题：
+ * 画图要求"一批可比较的记录（≥2 行）"，导出不挑形状，**任何分析结果都得有一份可导出的数据**。
+ * 以前登记结果数据集复用了画图那条判断，于是单行汇总、`{ met, unmet, rate }` 这类对象结果根本没有
+ * datasetId，用户说"把分析数据导出"时这些结果不存在、挑不到，只剩恰好长得像表格的那一份（规则 12）。
+ * 取法：明确的 rows → 画图那套结构探测 → 一批对象 → 单个对象当一行；标量/空值没有表可导，返回 undefined。
+ */
+export function extractExportableRows(result: unknown): { rows: Array<Record<string, unknown>>; labels: Record<string, string> } | undefined {
+  if (!isPlainObject(result) && !Array.isArray(result)) return undefined
+  const labels = extractRowsLabels(result)
+  if (isPlainObject(result) && Array.isArray(result.rows) && result.rows.length && result.rows.every(isPlainObject)) {
+    return { rows: result.rows as Array<Record<string, unknown>>, labels }
+  }
+  const chartable = tryExtractChartableRows(result)
+  if (chartable) return { rows: chartable, labels }
+  if (Array.isArray(result)) return result.length && result.every(isPlainObject) ? { rows: result as Array<Record<string, unknown>>, labels } : undefined
+  const { rowsLabels: _labels, sheets: _sheets, ...single } = result
+  return Object.keys(single).length ? { rows: [single], labels } : undefined
+}
+
+/**
  * 纯函数：取出 analyze_dataset 结果里模型按 codeGenReducer.ts 系统提示规则 10 给的多表契约——答案要
  * 拆成几张各自独立成表的清单时，模型会用 sheets 代替 rows/rowsLabels，这里按同一套 rows/rowsLabels
  * 解析规则（见 extractRowsLabels）逐表取出，不是另起一套新概念。调用方（orchestrator.ts）命中这个

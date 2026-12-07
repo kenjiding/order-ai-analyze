@@ -13,6 +13,7 @@ const QUESTIONS: Record<string, string> = {
   '24H派签': '这批运单的 24H 派签达标情况是什么？',
   '11点出仓': '这批运单的 11 点前出仓达标情况是什么？',
   '2D': '这批运单的 2D 时效达标情况是什么？',
+  '本地件次日签收': '这批运单里本地件的次日签收达标情况是什么？',
   'ND（5D及以上）': '这批运单的 5D 时效达标情况是什么？',
 }
 
@@ -22,6 +23,7 @@ export function listMetricEvalTargets(): MetricEvalTarget[] {
   return Object.entries(QUESTIONS).map(([term, question]) => {
     const definition = findGlossaryTerm(term)?.definition
     if (!definition) throw new Error(`业务术语对照表里的"${term}"没有登记口径，评测无从下手`)
-    return { term, definition: renderMetricDefinition(definition), question }
+    // 评测要逐单比对，所以带上固定的输出格式；线上问法是自由的，不带（见 renderMetricDefinition）
+    return { term, definition: renderMetricDefinition(definition, true), question }
   })
 }

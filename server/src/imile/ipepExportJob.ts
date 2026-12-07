@@ -67,7 +67,11 @@ export async function createImileExportJob(
       ...(params.titles ? { titles: params.titles } : {}),
     },
     label: '异步导出任务创建',
-    retryBusy: false,
+    // 这一步失败就是没创建成功（没有半成功状态），重试是安全的；而且"task in progress"这个失败
+    // 本身就是"上一个任务还没跑完，请稍等"——跟系统繁忙是同一类"等一下就好"，交给现成的退避重试处理，
+    // 不要直接让整个 job 失败（真实线上问题：用户暂停上一次分析后，iMile 侧那个导出任务还在独立跑着，
+    // 下一次请求立刻撞上这个限制）。
+    retryBusy: true,
   })
   if (!result.ok) {
     return { ok: false, status: result.status, message: result.message, rawText: result.rawText }

@@ -11,14 +11,19 @@ import { listCapabilities } from '../toolRegistry'
  * 所以这里不是风格检查，是正确性闸门。
  */
 
-test('护栏：每条已登记口径都必须写明 判定规则 / 用哪些字段 / 分母 / 空值处理', () => {
+test('护栏：每条已登记口径都必须写明 判定规则 / 用哪些字段 / 分母 / 空值处理 / 日期锚定字段', () => {
   for (const term of BUSINESS_GLOSSARY) {
     if (!term.definition) continue
-    const { rule, fields, denominator, unknown } = term.definition
+    const { rule, fields, denominator, unknown, dateAnchorField } = term.definition
     assert.ok(rule?.trim(), `口径「${term.term}」缺 rule（判定规则）`)
     assert.ok(fields?.length, `口径「${term.term}」缺 fields——不点名用哪个字段，模型会挑错（墨尔本时间 vs 当地时间）`)
     assert.ok(denominator?.trim(), `口径「${term.term}」缺 denominator（分母）`)
     assert.ok(unknown?.trim(), `口径「${term.term}」缺 unknown（空值怎么算）——空不等于未达标`)
+    assert.ok(
+      dateAnchorField?.trim(),
+      `口径「${term.term}」缺 dateAnchorField——不点名"今天/昨天"按哪个字段筛，模型会在不同问法里挑不同字段，` +
+        '导致同一天算出不同的基础单量',
+    )
   }
 })
 
@@ -26,9 +31,8 @@ test('护栏：按当地时钟判断的口径必须用 Local 字段，不能用�
   for (const term of BUSINESS_GLOSSARY) {
     const definition = term.definition
     if (!definition?.workday) continue // 只有涉及日历/时钟点的口径才受这条约束
-    // 填了 compute 的口径不走这条约束：renderMetricDefinition 根本不会被调用（见 datasetAnalyzer.ts
-    // analyzeDataset 的早退分支），fields 文本不会喂给模型，模型挑错字段的风险不存在；compute 内部
-    // 自己要不要用 xxxLocal 字段是实现细节，不该被这条"给模型看的提示"约束
+    // 填了 compute 的口径不走这条约束：判定由 compute 函数做（提示词要求模型直接调用它，不重写判定逻辑），
+    // 模型挑错字段的风险不存在；compute 内部自己要不要用 xxxLocal 字段是实现细节，不该被这条"给模型看的提示"约束
     if (definition.compute) continue
     const fieldText = definition.fields.join(' ')
     assert.match(
@@ -55,18 +59,26 @@ test('护栏：术语指向的能力必须真实存在，pending 的术语不能
   }
 })
 
-test('renderMetricDefinition：四个必填项都进文本，工作日规则有才进', () => {
+test('renderMetricDefinition：五个必填项都进文本，工作日规则有才进', () => {
   const rendered = renderMetricDefinition({
     rule: '签收减派件 <= 24 小时',
     fields: ['deliveryTime', 'signDate'],
     denominator: '达标+未达标',
     unknown: '任一为空不进分母',
+    dateAnchorField: 'scanDate',
   })
   assert.match(rendered, /判定规则：签收减派件 <= 24 小时/)
   assert.match(rendered, /必须使用的字段：deliveryTime、signDate/)
   assert.match(rendered, /分母：达标\+未达标/)
   assert.match(rendered, /判定不了（未知）的处理：任一为空不进分母/)
+  assert.match(rendered, /筛选"属于那天"的运单必须用这个字段的日期部分：scanDate/)
   assert.doesNotMatch(rendered, /工作日规则/)
+})
+
+test('renderMetricDefinition：输出格式要求只给离线评测用，线上问法是自由的，不能被"必须返回 perRow"约束', () => {
+  const definition = { rule: 'r', fields: ['f'], denominator: 'd', unknown: 'u', dateAnchorField: 'scanDate', outputShape: '返回格式必须是 {...}' }
+  assert.doesNotMatch(renderMetricDefinition(definition), /返回格式/)
+  assert.match(renderMetricDefinition(definition, true), /返回格式必须是/)
 })
 
 test('findMetricDefinition：认词类术语没有口径，指标类有', () => {
@@ -82,7 +94,7 @@ test('findMetricDefinition：认词类术语没有口径，指标类有', () => 
  * ND 则必须继续走模型（没有固定窗口小时数），防止以后有人"顺手"把 compute 加全或者删掉。
  */
 test('护栏：有固定公式的口径必须填 compute，不能再让模型现场写代码算', () => {
-  for (const term of ['24H派签', '2D', '3D', '4D', '11点出仓']) {
+  for (const term of ['24H派签', '2D', '3D', '4D', '11点出仓', '本地件次日签收']) {
     assert.ok(typeof findMetricDefinition(term)?.compute === 'function', `口径「${term}」应该填 compute，不该还在走模型现场写代码`)
   }
   assert.equal(findMetricDefinition('ND（5D及以上）')?.compute, undefined, 'ND 的窗口小时数由用户问法决定，compute 拿不到这个参数，应该继续走模型')
@@ -136,4 +148,22 @@ test('11点出仓 compute：跟生产 isBefore11Exit 同一套口径——没派
     { waybillNo: 'F', firstDsArriveDate: '2026-01-01 15:00:00', deliveryTime: '', dispatchStationTz: tz },
   ]) as { perRow: Record<string, string> }
   assert.deepEqual(result.perRow, { A: 'Y', B: 'N', C: 'Y', D: '', E: '', F: 'N' })
+})
+
+test('本地件次日签收 compute：按入站日历日的次日 23:59:59 判定（不是滚动 24h），只统计本地件，没签收按截止点是否已过区分', () => {
+  const compute = findMetricDefinition('本地件次日签收')!.compute!
+  const local = { clientCodeBrand: 'local' }
+  const result = compute([
+    { waybillNo: 'A', ...local, scanDate: '2025-01-06 23:00:00', signDate: '2025-01-07 22:00:00' }, // 滚动算 23h 也达标，换个更能区分的↓
+    { waybillNo: 'B', ...local, scanDate: '2025-01-06 01:00:00', signDate: '2025-01-07 23:00:00' }, // 相隔 46h：滚动 24h 会判未达标，日历日次日内 → 达标
+    { waybillNo: 'C', ...local, scanDate: '2025-01-06 23:00:00', signDate: '2025-01-07 23:59:59' }, // 恰好等于截止点 → 达标
+    { waybillNo: 'D', ...local, scanDate: '2025-01-06 08:00:00', signDate: '2025-01-08 00:00:00' }, // 后天 0 点 → 未达标
+    { waybillNo: 'E', ...local, scanDate: '2025-01-06 08:00:00', signDate: '' }, // 没签收且截止点早过 → 未达标
+    { waybillNo: 'F', ...local, scanDate: '2099-01-01 08:00:00', signDate: '' }, // 没签收但截止点在未来 → 还在等，判定不了
+    { waybillNo: 'G', ...local, scanDate: '', signDate: '2025-01-07 10:00:00' }, // 没有入站日 → 判定不了
+    { waybillNo: 'H', clientCodeBrand: 'temu', scanDate: '2025-01-06 08:00:00', signDate: '2025-01-07 10:00:00' }, // 非本地件：不进分母，也不进 perRow
+    { waybillNo: 'I', scanDate: '2025-01-06 08:00:00', signDate: '2025-01-07 10:00:00' }, // 没有品牌字段：不当本地件
+  ]) as { met: number; unmet: number; unknown: number; total: number; rate: number; perRow: Record<string, string> }
+  assert.deepEqual(result.perRow, { A: 'Y', B: 'Y', C: 'Y', D: 'N', E: 'N', F: '', G: '' })
+  assert.deepEqual([result.met, result.unmet, result.unknown, result.total, result.rate], [3, 2, 2, 5, 0.6])
 })

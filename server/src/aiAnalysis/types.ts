@@ -10,6 +10,12 @@ import type { AiExportFile } from '../../../shared/aiAnalysis/exportFile'
 export type ChatMessageMetadata = {
   capabilityIds: string[]
   datasetFields: Record<string, string[]>
+  /** datasetId → 这份数据集是什么的一句话说明。好几份数据集字段相近时（几张分析结果表），模型靠它认出
+   *  用户下一轮说的"把分析数据导出"指哪几份；老消息没有这个字段，读取方要容忍缺失 */
+  datasetTitles?: Record<string, string>
+  /** 这一轮回答里"分析产出的结果数据集"（区别于原始明细）。用户说"导出分析数据/刚才的结果"时，系统默认指的就是
+   *  最近一轮回答的这几份——这是系统自己记着的事实，不用模型从一堆 UUID 里猜 */
+  analysisDatasetIds?: string[]
 }
 
 export type ChatMessage = {

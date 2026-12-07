@@ -386,7 +386,7 @@
     "metricsSectionDesc": "勾选要展示在推送图片里的字段，默认全选",
     "supplierSectionTitle": "要推送的供应商",
     "supplierSectionDesc": "只统计本区间内有单量的供应商；未配置 Webhook/飞书群的置灰不可勾，需先去供应商配置里补上",
-    "supplierSectionDescMerged": "这里勾选的是合并排名图要发给谁；排名图内容始终是本区间所有有数据的供应商，不受这里勾选影响",
+    "supplierSectionDescMerged": "这里勾选的供应商会参与合并排名并收到排名图；未勾选的供应商不参与排名",
     "noTargetTooltip": "该供应商未配置推送目标（Webhook 或飞书群 chat_id），无法推送",
     "rankValue": "第 {{rank}} 名",
     "scoreUnit": "分",

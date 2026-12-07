@@ -422,7 +422,7 @@ export const centerWaybillQueryCapability: CapabilityDefinition = {
     '问题件上报时间/类型/原因；按 clientCode 分出的平台归属（temu/shein/本地件/其他）；入站时间（scanDate）；' +
     '以及派件/签收时间的两种时区版本（原始墨尔本时间，和已经换算成派件站点所在州的当地时间 deliveryTimeLocal/signDateLocal）。' +
     '24H 派签、2D/3D/4D/ND 时效、11点前出仓这类达标口径**不在这里算成字段**：它们登记在业务术语与口径表里，' +
-    '取到明细之后调 analyze_dataset 并把 metricTerm 填成对应术语名，系统会按登记的口径算。' +
+    '取到明细之后调 analyze_dataset 并把 metricTerms 填上对应术语名（涉及几个指标填几个，一次分析算完），系统会按登记的口径算。' +
     '支持两种问法：1) 用户点名了具体运单号；2) 用户没给具体运单号、只给了时间范围/日期，会先按时间范围查' +
     '到件扫描记录拿到原始运单号，再查详情——这种按时间范围查的问法必须同时给出 stationCode（候选名单见本次调用的' +
     '参数 schema），到件扫描记录这个上游接口本身是按单个站点查的，不给站点就没法确定查哪个站点，不能只给时间范围。' +

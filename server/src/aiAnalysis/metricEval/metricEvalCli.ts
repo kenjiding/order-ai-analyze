@@ -49,14 +49,14 @@ export async function runMetricEval(): Promise<MetricEvalRunResult[]> {
       }
       // 同一条口径连跑多遍：单次对不代表稳定，生成的代码每次可能不一样
       for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
-        // 口径走 metricDefinition 参数（跟线上 analyze_dataset 带 metricTerm 时完全同一条路），
-        // question 只放问法——这样测的就是线上真实链路，不是另搭一套
+        // 口径走 metrics 参数（跟线上 analyze_dataset 带 metricTerms 时同一条路），question 只放问法。
+        // 故意不传 compute：评测量的是"模型照口径原文自己写代码"这条路稳不稳（没有现成函数的口径，比如 ND，
+        // 线上就是这条路；有函数的口径，口径原文写得够不够清楚也值得盯着，函数的正确性由单测盯）
         const generated = await runCodeGenReducer(
           target.question,
-          fixture.rows,
-          fixture.fieldDescriptions,
+          { d1: { rows: fixture.rows, fieldDescriptions: fixture.fieldDescriptions } },
           undefined,
-          target.definition,
+          [{ term: target.term, definition: target.definition }],
         )
         if (!generated.ok) {
           results.push({ fixtureId: fixture.id, term: target.term, attempt, pass: false, detail: `代码生成/执行失败：${generated.error}` })

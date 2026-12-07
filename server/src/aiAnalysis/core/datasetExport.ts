@@ -112,7 +112,13 @@ function buildWorkbook(sheets: DatasetSheet[]): ExcelJS.Workbook {
 }
 
 export type ExportDatasetParams = {
-  datasetId: string
+  /**
+   * 要导出的一份或多份数据集。多份时合成一个 xlsx、每份各占一个 sheet——"把分析数据导出给我"指的往往是
+   * 一次回答背后的好几张结果表（汇总 + 各指标明细），不是其中某一张；只给一个 datasetId 的接口会逼着模型
+   * 在好几张里挑一张、其余悄悄丢掉。sheetName 是这份数据在文件里的表名（模型最清楚每份是什么）；
+   * 数据集本身已经是多表结果时，它每张表用自己的名字，sheetName 不生效。
+   */
+  datasets: ReadonlyArray<{ datasetId: string; sheetName?: string }>
   regionCode: string
   /** 导出文件名前缀（用来提示用户这是哪批数据），实际落盘文件名是随机 UUID，这个只用来拼最终下载文件名 */
   label: string
@@ -128,9 +134,9 @@ function applyFilter(rows: Record<string, string>[], params: ExportDatasetParams
 }
 
 /**
- * 数据集是模型按 sheets 契约（见 codeGenReducer.ts 规则 10）登记出来的多表结果时走这条路：
- * 每张表各自按 filterField/filterValue 筛一遍（跟单表路径同一套筛选语义），渲染成一个 xlsx，
- * 一张表一个 sheet——分成几张表、每张叫什么名字，都是模型自己在分析代码里决定的，这里只管
+ * 要导出的是多份数据集、或者数据集是模型按 sheets 契约（见 codeGenReducer.ts 规则 10）登记出来的多表结果时
+ * 走这条路：每张表各自按 filterField/filterValue 筛一遍（跟单表路径同一套筛选语义），渲染成一个 xlsx，
+ * 一张表一个 sheet——分成几张表、每张叫什么名字，都是模型自己决定的，这里只管
  * "收到几张表就渲染几个 sheet"这一个纯结构性步骤，不关心表是按什么业务维度拆出来的。
  */
 async function exportSheetsToFile(params: ExportDatasetParams, sheets: DatasetSheet[]): Promise<ExportDatasetResult> {
@@ -153,13 +159,33 @@ async function exportSheetsToFile(params: ExportDatasetParams, sheets: DatasetSh
 }
 
 export async function exportDatasetToFile(params: ExportDatasetParams): Promise<ExportDatasetResult> {
-  const rows = getDatasetRows(params.datasetId)
-  if (!rows) return { ok: false, error: '数据集已过期或不存在，请先重新调用对应的数据源获取数据' }
+  if (!params.datasets.length) return { ok: false, error: '至少要传一个要导出的数据集' }
+  const sources = params.datasets.map(({ datasetId, sheetName }) => ({
+    datasetId,
+    sheetName,
+    rows: getDatasetRows(datasetId),
+    sheets: getDatasetSheets(datasetId),
+  }))
+  // 全有或全无：好几份里有一份过期就整体报错，不能悄悄少导一份还说"导出成功了"（规则 12）
+  const missing = sources.filter((source) => !source.rows).map((source) => source.datasetId)
+  if (missing.length) return { ok: false, error: `数据集已过期或不存在（${missing.join('、')}），请先重新调用对应的数据源获取数据` }
 
-  const sheets = getDatasetSheets(params.datasetId)
-  if (sheets) return exportSheetsToFile(params, sheets)
+  // 单张普通表保持原来的 CSV；多份数据集或多表数据集才需要 xlsx 的 sheet 结构
+  const [only] = sources
+  if (sources.length > 1 || only.sheets) {
+    const sheets = sources.flatMap((source, index): DatasetSheet[] =>
+      source.sheets ?? [
+        {
+          name: source.sheetName?.trim() || `数据${index + 1}`,
+          rows: source.rows ?? [],
+          fieldDescriptions: getDatasetFieldDescriptions(source.datasetId) ?? {},
+        },
+      ],
+    )
+    return exportSheetsToFile(params, sheets)
+  }
 
-  const filtered = applyFilter(rows, params)
+  const filtered = applyFilter(only.rows ?? [], params)
   if (filtered.length === 0) {
     return { ok: false, error: params.filterField ? `按 ${params.filterField}=${params.filterValue} 筛选后没有匹配的记录，没有可导出的数据` : '这批数据集是空的，没有可导出的数据' }
   }
@@ -168,7 +194,7 @@ export async function exportDatasetToFile(params: ExportDatasetParams): Promise<
   const dir = getExportDir()
   await mkdir(dir, { recursive: true })
   const filePath = join(dir, `${exportId}.csv`)
-  const fieldDescriptions = getDatasetFieldDescriptions(params.datasetId) ?? {}
+  const fieldDescriptions = getDatasetFieldDescriptions(only.datasetId) ?? {}
   await writeFile(filePath, toCsv(filtered, fieldDescriptions), 'utf-8')
 
   const filename = `${params.label}.csv`
