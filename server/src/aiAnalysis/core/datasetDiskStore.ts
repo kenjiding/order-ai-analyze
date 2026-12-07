@@ -62,6 +62,7 @@ export async function writeDatasetToDisk(datasetId: string, payload: DiskDataset
   const finalPath = filePathOf(datasetId)
   if (!finalPath) throw new Error(`非法 datasetId：${datasetId}`)
   await mkdir(getDatasetCacheDir(), { recursive: true })
+  purgeOpportunistically()
   const tmpPath = `${finalPath}.${process.pid}.tmp`
   try {
     await pipeline(toChunks(payload), createGzip({ level: 1 }), createWriteStream(tmpPath))
@@ -84,14 +85,23 @@ export async function readDatasetFromDisk(datasetId: string): Promise<DiskDatase
     }
     // 不能用 .pipe()：它不转发读流的错误，文件不存在会变成未捕获异常；callback 版 pipeline 会把错误传给 gunzip，
     // 下面的 for await 才能抓到
+    const source = createReadStream(path)
     const gunzip = createGunzip()
-    pipelineCb(createReadStream(path), gunzip, () => undefined)
+    pipelineCb(source, gunzip, () => undefined)
     const lines = createInterface({ input: gunzip, crlfDelay: Infinity })
     let meta: DiskDatasetPayload['meta'] | undefined
     const rows: Record<string, string>[] = []
-    for await (const line of lines) {
-      if (!meta) meta = JSON.parse(line)
-      else if (line) rows.push(JSON.parse(line))
+    try {
+      for await (const line of lines) {
+        if (!meta) meta = JSON.parse(line)
+        else if (line) rows.push(JSON.parse(line))
+      }
+    } finally {
+      // 某一行损坏时 JSON.parse 抛错会提前退出循环：readline 的 close 不会销毁底层流，文件句柄会一直挂着
+      // 直到 GC，损坏文件被反复读到就会堆出一批泄漏的 fd，这里无论成败都显式销毁
+      lines.close()
+      gunzip.destroy()
+      source.destroy()
     }
     if (!meta) return undefined
     // 只续 atime（滑动期限），保持 mtime（落盘时间）不变，绝对期限才不会被读取推迟
@@ -101,6 +111,16 @@ export async function readDatasetFromDisk(datasetId: string): Promise<DiskDatase
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[datasetDiskStore] 读取 ${datasetId} 失败，按未命中处理`, err)
     return undefined
   }
+}
+
+/** 定时清理一天才跑一次（见 scheduler 的保留期任务），而大数据集一份就是上百 MB：一天里没人再读的文件
+ * 会一直占到第二天清晨，ECS 的磁盘还跟数据库共用。所以每次写盘时顺手清一遍，最多每 10 分钟一次 */
+let lastPurgeAt = 0
+function purgeOpportunistically(): void {
+  const now = Date.now()
+  if (now - lastPurgeAt < 10 * 60 * 1000) return
+  lastPurgeAt = now
+  purgeOldDatasetCacheFiles().catch((err) => console.error('[datasetDiskStore] 写盘时顺手清理失败', err))
 }
 
 /** 定时清理用（见 jobs/scheduler.ts）：只负责回收磁盘，期限的强制执行在读取侧；顺带清掉崩溃遗留的 .tmp */

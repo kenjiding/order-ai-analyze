@@ -3,7 +3,6 @@ import { runCodeGenReducer, type CodeGenReducerResult } from '../codeGenReducer'
 import { renderMetricDefinition, type MetricDefinition } from './businessGlossary'
 import { assertWithinDatasetLimit } from './datasetLimits'
 import { DATASET_CACHE_IDLE_TTL_MS, DATASET_CACHE_MAX_AGE_MS, readDatasetFromDisk, writeDatasetToDisk } from './datasetDiskStore'
-import { acquireLargeDatasetSlot, releaseLargeDatasetSlot } from './largeDatasetLimiter'
 import { createShortTermCache } from './shortTermCache'
 
 /**
@@ -76,7 +75,11 @@ function shareDataset(datasetId: string, entry: DatasetEntry): void {
     return
   }
   const { rows, fieldDescriptions, sheets, provenance } = entry
-  writeDatasetToDisk(datasetId, { rows, meta: { fieldDescriptions, sheets, provenance } }).then(
+  // 分表只存边界（表名/字段说明/行数），不存各表的行：sheets 里的行就是 rows 摊平前的同一批对象，
+  // 整份写进元信息会让文件翻倍，还会把整份数据塞进"第一行"变成一个巨大字符串（正是落盘要避开的）；
+  // 补水时按行数从 rows 切回各表，行对象仍然共享，堆里也不会因此翻倍
+  const sheetBoundaries = sheets?.map((sheet) => ({ name: sheet.name, fieldDescriptions: sheet.fieldDescriptions, rowCount: sheet.rows.length }))
+  writeDatasetToDisk(datasetId, { rows, meta: { fieldDescriptions, sheets: sheetBoundaries, provenance } }).then(
     () => {
       entry.diskBacked = true // 此后堆里按空闲 TTL 留存
     },
@@ -135,6 +138,27 @@ export function registerMultiSheetDataset(sheets: DatasetSheet[], now = Date.now
   return datasetId
 }
 
+type SheetBoundary = { name: string; fieldDescriptions: Record<string, string>; rowCount: number }
+
+function rebuildSheets(rows: Record<string, string>[], boundaries: unknown): DatasetSheet[] | undefined {
+  if (!Array.isArray(boundaries)) return undefined
+  let offset = 0
+  return (boundaries as SheetBoundary[]).map(({ name, fieldDescriptions, rowCount }) => {
+    const sheetRows = rows.slice(offset, offset + rowCount)
+    offset += rowCount
+    return { name, rows: sheetRows, fieldDescriptions }
+  })
+}
+
+/** 同一个 worker 上同一时刻只读一份盘上的数据集：补水一份大数据集会把堆涨回 GB 级，并发读只会叠高峰值。
+ * 不跟取数共用 largeDatasetLimiter 的名额——取数一占就是几十分钟，追问的补水（几秒）不该排在它们后面 */
+let diskReadChain: Promise<unknown> = Promise.resolve()
+function readDiskExclusive(datasetId: string): ReturnType<typeof readDatasetFromDisk> {
+  const run = diskReadChain.then(() => readDatasetFromDisk(datasetId))
+  diskReadChain = run.catch(() => undefined)
+  return run
+}
+
 /**
  * 把别的进程/上一轮登记的数据集补水到本进程的 Map 里，让后续所有读取继续走同步路径。
  * 在 run 开始时调用一次，范围是"模型这轮可能引用到的 datasetId"：恢复的 checkpoint 里带的，
@@ -154,24 +178,16 @@ export async function hydrateDatasets(datasetIds: readonly string[], now = Date.
     // cachedAt 按补水时间算：Redis 侧 getex 本身就是读到即续命的滑动 TTL，两边语义保持一致
     datasets.set(datasetId, { ...entry, cachedAt: now })
   }
-  // Redis 没有的再找盘上的（大数据集）。磁盘读取串行且受并发闸限制：每份都是几十万行的 parse，并发读只会把堆峰值叠高
+  // Redis 没有的再找盘上的（大数据集）。磁盘读取在本 worker 内串行（见 readDiskExclusive）
   let fromDisk = 0
   for (const datasetId of missing) {
     if (found.has(datasetId)) continue
-    // 补水一份大数据集会把堆涨回 1GB 级，跟取数共用同一道并发闸；slot 只包住磁盘读取，不会跟
-    // orchestrator 里"取数时持有的 slot"嵌套（hydrate 都在取数之外调用），不存在互相等待
-    await acquireLargeDatasetSlot()
-    let payload: Awaited<ReturnType<typeof readDatasetFromDisk>>
-    try {
-      payload = await readDatasetFromDisk(datasetId)
-    } finally {
-      releaseLargeDatasetSlot()
-    }
+    const payload = await readDiskExclusive(datasetId)
     if (!payload) continue
     datasets.set(datasetId, {
       rows: payload.rows,
       fieldDescriptions: payload.meta.fieldDescriptions,
-      sheets: payload.meta.sheets as DatasetSheet[] | undefined,
+      sheets: rebuildSheets(payload.rows, payload.meta.sheets),
       provenance: payload.meta.provenance as DatasetProvenance | undefined,
       cachedAt: now,
       diskBacked: true,

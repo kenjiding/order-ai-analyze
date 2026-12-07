@@ -28,17 +28,36 @@ test('readDatasetFromDisk：不存在或 id 格式非法（路径穿越）都返
   await assert.rejects(() => writeDatasetToDisk('../x', { rows: [], meta: { fieldDescriptions: {} } }))
 })
 
-test('hydrateDatasets：堆里没有、Redis 没有、盘上有 → 补水回来，rows/分表/出处都在', async () => {
-  const sheets = [{ name: 'S1', rows: [{ a: '1' }], fieldDescriptions: { a: 'A' } }]
+test('hydrateDatasets：堆里没有、Redis 没有、盘上有 → 补水回来；分表按边界从 rows 切回，行对象与 rows 共享', async () => {
   await writeDatasetToDisk(ID_B, {
-    rows: [{ a: '1' }, { a: '2' }],
-    meta: { fieldDescriptions: { a: 'A' }, sheets, provenance: { producedBy: 'centerWaybillQuery' } },
+    rows: [{ a: '1' }, { a: '2' }, { a: '3' }],
+    meta: {
+      fieldDescriptions: { a: 'A' },
+      sheets: [
+        { name: 'S1', fieldDescriptions: { a: 'A' }, rowCount: 2 },
+        { name: 'S2', fieldDescriptions: { a: 'A2' }, rowCount: 1 },
+      ],
+      provenance: { producedBy: 'centerWaybillQuery' },
+    },
   })
   assert.equal(getDatasetRows(ID_B), undefined)
   await hydrateDatasets([ID_B])
-  assert.deepEqual(getDatasetRows(ID_B), [{ a: '1' }, { a: '2' }])
-  assert.deepEqual(getDatasetSheets(ID_B), sheets)
+  const rows = getDatasetRows(ID_B)
+  assert.deepEqual(rows, [{ a: '1' }, { a: '2' }, { a: '3' }])
+  const sheets = getDatasetSheets(ID_B)
+  assert.deepEqual(sheets?.map((s) => [s.name, s.rows.length, s.fieldDescriptions.a]), [['S1', 2, 'A'], ['S2', 1, 'A2']])
+  assert.equal(sheets?.[1].rows[0], rows?.[2]) // 同一个对象，不是各存一份
   assert.equal(getDatasetProvenance(ID_B)?.producedBy, 'centerWaybillQuery')
+})
+
+test('readDatasetFromDisk：文件中间有损坏行时返回 undefined、不抛错、不泄漏句柄', async () => {
+  const id = '99999999-9999-4999-8999-999999999999'
+  const { createGzip } = await import('node:zlib')
+  const { createWriteStream } = await import('node:fs')
+  const { pipeline } = await import('node:stream/promises')
+  const { Readable } = await import('node:stream')
+  await pipeline(Readable.from(['{"fieldDescriptions":{}}\n', '{"a":"1"}\n', '{坏掉的行\n']), createGzip(), createWriteStream(join(getDatasetCacheDir(), `${id}.ndjson.gz`)))
+  assert.equal(await readDatasetFromDisk(id), undefined)
 })
 
 test('期限：滑动 2 小时没人读过期；读取只续滑动期限、不推迟 4 小时绝对期限；读取侧自己判断，不依赖定时清理', async () => {

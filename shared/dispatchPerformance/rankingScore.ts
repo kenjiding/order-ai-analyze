@@ -6,8 +6,6 @@
 import {
   MIN_EFFECTIVE_WEIGHT_RATIO,
   MIN_RATE_SAMPLE,
-  scoreBefore11,
-  scoreDispatch24h,
   ticketsToBefore11Green,
   ticketsToDispatch24hGreen,
 } from '../vendorAnalysis/rankingScore'
@@ -111,13 +109,26 @@ function median(sorted: number[]): number | null {
   return (sorted[mid - 1]! + sorted[mid]!) / 2
 }
 
-/** 两条曲线族：出仓类复用 scoreBefore11（99/95/90），派签类复用 scoreDispatch24h（95/92/85） */
+/** 仅用于「差多少单到绿线」：出仓类绿线 99%，派签类绿线 95%；得分曲线两类相同（scoreRate） */
 const CURVE_FAMILY: Record<DispatchRankingMetricKey, 'exit' | 'sign'> = {
   'dispatch.before11Exit': 'exit',
   'dispatch.sameDayExit': 'exit',
   'dispatch.sign24h': 'sign',
   'dispatch.nextDaySign': 'sign',
   'dispatch.priorityNextDaySign': 'sign',
+}
+
+/**
+ * 5 项指标统一的得分曲线（本页专用，不动 vendorAnalysis 的同名函数）：官方绿线 95% 只给 90 分，
+ * 必须 ≥99% 才是 100，保证「全部指标 ≥99%」才可能拿满分。
+ */
+function scoreRate(rate: number): number {
+  const pct = rate * 100
+  if (pct >= 99) return 100
+  if (pct >= 95) return 90 + (10 * (pct - 95)) / 4
+  if (pct >= 92) return 80 + (10 * (pct - 92)) / 3
+  if (pct >= 85) return 60 + (20 * (pct - 85)) / 7
+  return Math.max(0, (60 * pct) / 85)
 }
 
 function metricTriple(
@@ -173,7 +184,7 @@ function scoreOneMetric(
   if (total < minSample) {
     return { key, baseWeight, score: null, included: false, insufficientSample: true, rawValue: rate, ticketsToGreen }
   }
-  const score = curve === 'exit' ? scoreBefore11(rate) : scoreDispatch24h(rate)
+  const score = scoreRate(rate)
   return { key, baseWeight, score, included: true, insufficientSample: false, rawValue: rate, ticketsToGreen }
 }
 
@@ -212,13 +223,15 @@ export function rankDispatchSuppliers(
     if (weightSum > 0) {
       for (const p of included) score += (p.baseWeight / weightSum) * (p.score as number)
     }
+    // 只有每个纳入项都拿满分才显示 100；否则四舍五入到 100.0 也要压到 99.9
+    const allFull = included.length > 0 && included.every((p) => p.score === 100)
     return {
       supplierKey: v.supplierKey,
       vendorCode: v.vendorCode,
       supplierName: v.supplierName,
       vendorProfit: v.vendorProfit,
       partials,
-      score: round1(score),
+      score: allFull ? 100 : Math.min(99.9, round1(score)),
       sampleInsufficient: totalWeight <= 0 || weightSum / totalWeight < MIN_EFFECTIVE_WEIGHT_RATIO,
     }
   })

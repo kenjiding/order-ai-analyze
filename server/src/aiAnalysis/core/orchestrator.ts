@@ -6,6 +6,7 @@ import { listCapabilities } from '../toolRegistry'
 import type { ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY, findGlossaryTerm } from './businessGlossary'
 import { buildRecentWeekdayTable } from './dayRange'
+import { localDateInTz, resolveRegionTz, weekdayInTz } from '../../imile/ausTimezone'
 import {
   collectAuthoritativeColumns,
   renderAuthorityTable,
@@ -557,16 +558,19 @@ function resolveToolCallDecision(toolCall: OrchestratorToolCall, capabilityIds: 
 }
 
 /** 导出给路由评测集复用（见 routingEval.ts）：评测要用跟线上一模一样的提示词，不能自己拼一份 */
-export function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[]): string {
-  const today = new Date()
-  const todayStr = today.toISOString().slice(0, 10)
-  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][today.getDay()]
+export function buildOrchestratorSystemPrompt(capabilities: CapabilityDefinition[], regionCode?: string): string {
+  // "今天"和星期几必须同一个时区算：之前日期取 UTC、星期取服务器本地，当地凌晨到上午整张周表会错一天
+  const tz = resolveRegionTz(regionCode)
+  const now = Date.now()
+  const todayStr = localDateInTz(now, tz)
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][weekdayInTz(now, tz)]
   return [
     '你是一个数据分析 agent，负责理解用户关于运单/派签/供应商等业务数据的问题，自己决定调用哪些数据能力、' +
       '要不要连续调用多个能力组合着回答，直到有足够信息给出答案。',
     `今天是 ${todayStr}（${weekday}），遇到"上周""这个月"等相对时间，自己换算成绝对日期范围。` +
       '下面这张表是本周、上周每天对应的绝对日期，直接查表取用，不要自己心算"今天星期几、所以上周四是哪天"——' +
-      '跨周心算最容易在周末附近出错，错了也不会被发现：\n' +
+      '跨周心算最容易在周末附近出错，错了也不会被发现。"周/星期/礼拜"后面的数字是星期几（周1=周一…周6=周六，周7=周日），' +
+      '不是几号——"上周1"是上周一，不是"上周的 1 号"；只有"1号""12月1日"这种带"号/日/月"的才是几号：\n' +
       buildRecentWeekdayTable(todayStr) +
       '\n问法里如果点名的是某一天（"上周四""昨天""12月3号"这种单独一天，不是"上周"整周），查到这一天后，' +
       '对应能力的 startDate 和 endDate 要填成同一天——不要因为能力一次最多能查 7 天就顺手凑成一整周的范围，' +
@@ -815,7 +819,7 @@ export async function runAgentOrchestrator(
 
   const llm = createAiAnalysisLlm()
 
-  const systemPrompt = buildOrchestratorSystemPrompt(capabilities)
+  const systemPrompt = buildOrchestratorSystemPrompt(capabilities, regionCode)
   const conversation: ChatCompletionMessageParam[] = [
     { role: 'system', content: systemPrompt },
     ...(priorCheckpoint?.collected.length ? [{ role: 'system', content: buildResumeContextNote(priorCheckpoint.collected) } as ChatCompletionMessageParam] : []),
@@ -1255,6 +1259,11 @@ export async function runAgentOrchestrator(
     // 还要继续：把大脑这轮的 assistant 消息（含全部 tool_calls）原样放回对话。
     // 下面每个 tool_call 都必须配一条 tool 结果，否则下一轮请求会因为"有 tool_call 没对应结果"被 API 拒绝
     if (message) conversation.push(message as ChatCompletionMessageParam)
+
+    // 已落盘的大数据集在堆里只按空闲 3 分钟留存：一次 run 可能因为别的取数跑了十几分钟，期间没人读它就被清出堆，
+    // 而下面这些执行分支里有同步读取（join 取 rows、$datasetColumn、权威来源 provenance、导出）读不到会当成"不存在"。
+    // 每轮执行前补一次：数据集还在堆里时只是续命（零 IO），被清出去了就从盘补水
+    await hydrateDatasets([...runDatasetIds])
 
     const { executable, rejections } = triageDecisions(decisions)
     /** tool_call id → 回给模型的那条 tool 结果（已序列化）：先放回绝掉的，执行完再放执行结果 */
