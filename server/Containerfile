@@ -25,6 +25,9 @@ ENV HOST=0.0.0.0
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 
 RUN addgroup -S app && adduser -S app -G app
+# 容器以非 root 的 app 运行，/workspace 属 root，进程没法在 cwd 下自建 upload-storage（EACCES: mkdir）。
+# 可写数据统一放 /data，目录先建好并归 app：命名卷首次挂载时会继承这里的属主
+RUN mkdir -p /data/job-artifacts /data/upload-storage && chown -R app:app /data
 USER app
 
 EXPOSE 8787

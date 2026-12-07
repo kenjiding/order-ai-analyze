@@ -55,6 +55,9 @@ services:
       HOST: 0.0.0.0
       DATABASE_URL: postgresql://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-warehouse}@postgres:5432/${POSTGRES_DB:-warehouse}
       JOB_ARTIFACT_DIR: /data/job-artifacts
+      AI_DATASET_CACHE_DIR: /data/upload-storage/ai-datasets
+      AI_EXPORT_DIR: /data/upload-storage/ai-exports
+      CONTAINER_UPLOAD_DIR: /data/upload-storage/container-images
       # 与 mem_limit 分层：堆内存设软上限，命中时是可控的 JS 堆溢出崩溃（有日志/堆栈），
       # 而不是被内核 OOM killer 无预警地强杀整个进程、殃及同机其它容器
       NODE_OPTIONS: --max-old-space-size=1536
@@ -66,6 +69,7 @@ services:
       start_period: 30s
     volumes:
       - job_artifacts:/data/job-artifacts
+      - upload_storage:/data/upload-storage
 
   warehouse-worker:
     build:
@@ -95,11 +99,16 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-warehouse}@postgres:5432/${POSTGRES_DB:-warehouse}
       REDIS_URL: redis://redis:6379
       JOB_ARTIFACT_DIR: /data/job-artifacts
+      AI_DATASET_CACHE_DIR: /data/upload-storage/ai-datasets
+      AI_EXPORT_DIR: /data/upload-storage/ai-exports
+      CONTAINER_UPLOAD_DIR: /data/upload-storage/container-images
       NODE_OPTIONS: --max-old-space-size=10240
     command: ['sh', '-c', 'pnpm worker:start']
     volumes:
       - job_artifacts:/data/job-artifacts
+      - upload_storage:/data/upload-storage
 
 volumes:
   postgres_data:
   job_artifacts:
+  upload_storage:

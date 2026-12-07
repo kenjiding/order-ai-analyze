@@ -16,8 +16,8 @@ export const JOB_NAME = '中心运单查询'
 /** 与直连 searchWaybill 共用同一个 saastms 运单查询页（workOrderPushWaybills.ts 原来的门户头） */
 export const PAGE = { envPrefix: 'IMILE_CENTER_WAYBILL_EXPORT', defaults: IMILE_DS_SAAS_TMS_PORTAL }
 
-/** iMile 中心运单查询（导出）单次最多支持 5000 个单号，不是原 searchWaybill 那个 1000 的限制 */
-export const WAYBILL_QUERY_BATCH_SIZE = 5000
+/** iMile 中心运单查询（导出）单次最多支持 9999 个单号，不是原 searchWaybill 那个 1000 的限制 */
+export const WAYBILL_QUERY_BATCH_SIZE = 9999
 export const BATCH_DELAY_MS = 300
 
 /** 抓包自导出按钮的列定义 XML，add_export 必须原样带上，否则报参数缺失；新增列改这里 + COLUMN_MAP 即可 */
@@ -135,7 +135,7 @@ export function buildQueryContent(input: { waybillNos: string[]; startTime: stri
 }
 
 /**
- * 按 waybillNo 批量查「中心运单查询」导出结果（自动按 5000/批分片 + 批间限速），
+ * 按 waybillNo 批量查「中心运单查询」导出结果（自动按 9999/批分片 + 批间限速），
  * 返回原始多列记录（表头已转字段名，见 CENTER_WAYBILL_QUERY_COLUMN_MAP）。
  * 其他需要运单详情（不止供应商归属）的场景直接复用这个函数即可。
  */
