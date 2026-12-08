@@ -68,7 +68,7 @@ test('registerDataset：行数超过 MAX_DATASET_ROWS 时拒绝登记，抛 Data
 })
 
 test('registerDataset：出处（产出它的能力）跟着数据集自己存，不是挂在某个 run 内的映射表上', () => {
-  const withProvenance = registerDataset([{ value: 'ADL' }], {}, { producedBy: 'stationQuery' }, 5_000)
+  const withProvenance = registerDataset([{ value: 'ADL' }], {}, { provenance: { producedBy: 'stationQuery' } }, 5_000)
   assert.deepEqual(getDatasetProvenance(withProvenance, 5_000), { producedBy: 'stationQuery' })
   // 派生数据集（codegen/join 产出）没有出处：它不是任何标识的权威来源
   assert.equal(getDatasetProvenance(registerDataset([{ a: '1' }], {}, undefined, 5_000), 5_000), undefined)
@@ -76,7 +76,7 @@ test('registerDataset：出处（产出它的能力）跟着数据集自己存�
 })
 
 test('analyzeDataset：传了已过期的 datasetId 时点名是哪几个，不含糊说一句"数据集不存在"', async () => {
-  const alive = registerDataset([{ waybillNo: 'A' }], {}, { producedBy: 'x' })
+  const alive = registerDataset([{ waybillNo: 'A' }], {}, { provenance: { producedBy: 'x' } })
   const result = await analyzeDataset([alive, 'ghost-1', 'ghost-2'], '随便问问')
   assert.equal(result.ok, false)
   assert.match(String(!result.ok && result.error), /ghost-1、ghost-2/)

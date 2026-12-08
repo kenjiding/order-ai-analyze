@@ -13,6 +13,9 @@ export type CodeGenDataset = {
   fieldDescriptions: Record<string, string>
   /** 产出这份数据的能力 id；analyze_dataset/join 产出的派生数据集没有 */
   producedBy?: string
+  /** 这份数据是怎么来的（工具+入参 / 分析问题+输入集）：数据覆盖的范围和已经做过的筛选写在这里，
+   *  写代码的一步没有对话历史，靠它知道手里这批数据已经是什么范围 */
+  origin?: string
 }
 
 function describeDatasetsForPrompt(datasets: Record<string, CodeGenDataset>): string {
@@ -20,6 +23,7 @@ function describeDatasetsForPrompt(datasets: Record<string, CodeGenDataset>): st
     .map(([name, dataset]) =>
       [
         `【${name}】共 ${dataset.rows.length} 行${dataset.producedBy ? `，来自能力 ${dataset.producedBy}` : '，是上一步分析产出的派生数据'}`,
+        ...(dataset.origin ? [`来源（产出它时的工具+入参，决定这批数据覆盖的范围）：${dataset.origin}`] : []),
         '字段及含义：',
         JSON.stringify(dataset.fieldDescriptions, null, 2),
         '数据样例（只是示例，不代表全部数据，实际数据条数可能更多）：',

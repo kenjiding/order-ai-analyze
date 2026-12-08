@@ -34,7 +34,7 @@ const WRITE_CHUNK_ROWS = 2_000
 
 export type DiskDatasetPayload = {
   rows: Record<string, string>[]
-  meta: { fieldDescriptions: Record<string, string>; sheets?: unknown; provenance?: unknown }
+  meta: { fieldDescriptions: Record<string, string>; sheets?: unknown; provenance?: unknown; origin?: unknown; createdAt?: unknown }
 }
 
 export function getDatasetCacheDir(): string {

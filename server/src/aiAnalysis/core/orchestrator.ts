@@ -1,9 +1,10 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources/chat/completions'
 import { createAiAnalysisCompletion, createAiAnalysisLlm } from '../llmClient'
-import { buildLlmContext } from '../contextManager'
+import { buildLlmContext, renderRecentTurns } from '../contextManager'
+import { summarizeConversation } from '../contextSummarizer'
 import { composeFinalReport } from '../reportGenerator'
 import { listCapabilities } from '../toolRegistry'
-import type { ChatMessage } from '../types'
+import type { ActionRecord, ChatMessage } from '../types'
 import { BUSINESS_GLOSSARY, findGlossaryTerm } from './businessGlossary'
 import { buildRecentWeekdayTable } from './dayRange'
 import { localDateInTz, resolveRegionTz, weekdayInTz } from '../../imile/ausTimezone'
@@ -110,12 +111,15 @@ function logPromptSizeTelemetry(
   )
 }
 
-export type AgentRunArtifact =
+type OrchestratorOutcome =
   | { status: 'done'; report: string; results: CollectedCapabilityResult[]; visualization?: AiVisualization; exportFile?: AiExportFile }
   | { status: 'clarify'; question: string }
   | { status: 'unsupported'; message: string }
   /** 用户主动点了暂停：跟 done 一样是正常收尾（job 仍然是 succeeded），collected 带出去给下一轮继续用 */
   | { status: 'paused'; summary: string; collected: CollectedCapabilityResult[] }
+
+/** 不管哪种终态都带着本轮的动作记录出去：跨轮上下文要靠它知道"上一轮到底做了什么"（见 types.ts 的 ActionRecord） */
+export type AgentRunArtifact = OrchestratorOutcome & { actions: ActionRecord[] }
 
 const ANALYZE_DATASET_FN = 'analyze_dataset'
 const JOIN_DATASETS_FN = 'join_datasets'
@@ -222,8 +226,8 @@ const EXPORT_DATASET_TOOL: ChatCompletionTool = {
         datasets: {
           type: 'array',
           description:
-            '要导出的数据集，一份或多份。datasetId 取自之前某次能力调用或 analyze_dataset 分析结果里给的 datasetId（对话历史的溯源信息里' +
-            '每份数据集后面有一句"是什么"的说明，据此挑）——用户要的是分析/统计结果还是原始明细，决定填哪些，不要图省事总是填最早拿到的那个，' +
+            '要导出的数据集，一份或多份。datasetId 取自之前某次能力调用或 analyze_dataset 分析结果里给的 datasetId（Working Set 里每份数据集' +
+            '有一句"是什么"的说明和来源，据此挑）——用户要的是分析/统计结果还是原始明细，决定填哪些，不要图省事总是填最早拿到的那个，' +
             '也不要只填最后一次分析的那一个就当成"全部分析数据"。',
           items: {
             type: 'object',
@@ -639,9 +643,9 @@ export const ORCHESTRATOR_RULES: readonly string[] = [
     'report_unsupported；如果压根不是业务数据问题（寒暄、问你是谁/哪个AI、闲聊、骂人发泄情绪等），改用 direct_reply ' +
     '友好简短地回一句，不要把能力列表甩给用户，对不礼貌的话也要保持平和礼貌、不说教。',
     '6) 已经拿到足够回答用户问题的数据后，调用 finish_answer 结束——不要无意义地反复调用。',
-    '7) 每次只调用"回答用户最新这一次问题"真正需要的能力，判断标准是这次问题本身需要什么数据，不是"之前对话聊过什么话题"——' +
-      '如果之前问过别的指标（比如 24H 达标率），这次问的是完全不同的东西（比如派件时间分布），就不要因为"顺手"或者"之前查过相关数据"' +
-      '再调一遍不相关的能力，那样会浪费调用次数、还会让最终报告被无关内容带偏。',
+    '7) 用户的追问里"这些/再/其他/刚才那批"这类指代，按对话历史里的问答和动作记录、以及 Working Set 里的数据集来源去解析。' +
+      '已有的数据集范围够用就直接对它 analyze_dataset，不要重新取数；范围不够或已过期才重新取。' +
+      '每次只调用回答这次问题真正需要的能力，之前聊过的话题不构成再调一遍的理由。',
     '8) 业务术语对照表里 status 标为 pending 的术语，没有能力能回答，必须调用 report_unsupported' +
       '说明"这个术语还没有接入数据源"——不能自己编一份判断规则或凑一个口径去猜，猜错了比说"不支持"更糟。',
     '9) 标识型参数（站点编码这类）不能凭猜测填，具体怎么取值按上面那张表：**参数自带候选名单的，直接在它 schema ' +
@@ -659,7 +663,7 @@ export const ORCHESTRATOR_RULES: readonly string[] = [
       '新的 datasetId，跟原始数据集是两份不同的数据——原始数据集是明细，新的是这次的分析/统计结果。export_dataset/' +
       '再次 analyze_dataset 时，按用户这次到底想要哪些（"分析后的/处理后的/统计结果"还是"明细/原始数据/全部订单"）' +
       '选对应的 datasetId，不要图省事总是用最早拿到的那个。用户说"把分析数据/分析结果导出"指的是上一次回答背后的' +
-      '全部结果表（对话历史溯源信息里标了"分析结果：…"的那几份），export_dataset 的 datasets 要把它们都列上、每份起个表名，' +
+      '全部结果表（Working Set 里标了"分析结果"的那几份），export_dataset 的 datasets 要把它们都列上、每份起个表名，' +
       '不能只导出最后一次分析的那一张；只有用户明确点名某一份（"导出那个次日签收率"）才只列一份。',
     '13) 需要把多个指标/维度合并成一个数字才能回答的问题（加权综合分、A比B领先多少、按某个条件筛选后再算另一个口径…），' +
       '如果这些指标都能从同一组明细数据集算出来，必须只调用一次 analyze_dataset（把这组 datasetId 一次性都传进去、' +
@@ -774,12 +778,45 @@ export function findUnexportedAnalysisDatasets(
     .map((datasetId) => ({ datasetId, title: titles.get(datasetId) ?? '' }))
 }
 
+/** 数据集来源描述的长度上限：入参里可能带几百个运单号，句柄只需要能认出范围，不需要全文 */
+const ORIGIN_MAX_CHARS = 400
+
 /** 数据集标题进的是对话历史里每条消息的溯源行，不能把模型写的整段长问题原样塞进去 */
 function truncateTitle(text: string, max = 60): string {
   const oneLine = text.replace(/\s+/g, ' ').trim()
   return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine
 }
 
+/** 一步执行的结果备注：循环里据此攒出这一轮的动作记录（见 types.ts 的 ActionRecord） */
+type OutcomeNote = { summary: string; failed?: boolean; datasetId?: string }
+
+const ACTION_ARGS_MAX_CHARS = 300
+
+/** 把一个已执行的决策压成动作记录里的 tool + args：只留能认出"做了什么"的信息，大参数截断 */
+export function describeActionForRecord(decision: ExecutableDecision): { tool: string; args: string } {
+  const clip = (text: string) => truncateTitle(text, ACTION_ARGS_MAX_CHARS)
+  switch (decision.action) {
+    case 'call_capability':
+      return { tool: decision.capabilityId, args: clip(JSON.stringify(decision.rawArgs ?? {})) }
+    case 'analyze_dataset':
+      return {
+        tool: 'analyze_dataset',
+        args: clip(`输入=[${decision.datasetIds.join(', ')}]${decision.metricTerms.length ? `，口径=${decision.metricTerms.join('、')}` : ''}；问题：${decision.question}`),
+      }
+    case 'join_datasets':
+      return {
+        tool: 'join_datasets',
+        args: clip(`${decision.joinType}：左=${decision.leftDatasetId}[${decision.leftKeyFields.join(',')}] 右=${decision.rightDatasetId}[${decision.rightKeyFields.join(',')}]`),
+      }
+    case 'export_dataset':
+      return { tool: 'export_dataset', args: clip(`${decision.label}；数据集=[${decision.datasets.map((d) => d.datasetId).join(', ')}]`) }
+  }
+}
+
+/**
+ * 对外入口：跑完 orchestrator 循环，把这一轮的动作记录一并带出去。动作记录在循环里随执行逐步攒下，
+ * 不管循环从哪个出口收尾（含 clarify/unsupported），记录都不会丢——上一轮"做了什么"是下一轮的事实来源。
+ */
 export async function runAgentOrchestrator(
   messages: ChatMessage[],
   regionCode: string,
@@ -789,6 +826,21 @@ export async function runAgentOrchestrator(
   checkPauseRequested: () => Promise<boolean>,
   priorCheckpoint?: { collected: CollectedCapabilityResult[] },
 ): Promise<AgentRunArtifact> {
+  const actions: ActionRecord[] = []
+  const outcome = await runOrchestratorLoop(messages, regionCode, isSuperAdmin, userId, emit, checkPauseRequested, priorCheckpoint, actions)
+  return { ...outcome, actions }
+}
+
+async function runOrchestratorLoop(
+  messages: ChatMessage[],
+  regionCode: string,
+  isSuperAdmin: boolean,
+  userId: string,
+  emit: (notice: AgentRunNotice) => Promise<void>,
+  checkPauseRequested: () => Promise<boolean>,
+  priorCheckpoint: { collected: CollectedCapabilityResult[] } | undefined,
+  actions: ActionRecord[],
+): Promise<OrchestratorOutcome> {
   const capabilities = await listCapabilities()
   const capabilityById = new Map(capabilities.map((c) => [c.id, c]))
   const capabilityIds = new Set(capabilityById.keys())
@@ -820,10 +872,17 @@ export async function runAgentOrchestrator(
   const llm = createAiAnalysisLlm()
 
   const systemPrompt = buildOrchestratorSystemPrompt(capabilities, regionCode)
+  const llmContext = await buildLlmContext(messages, { summarize: summarizeConversation })
+  const recentTurns = renderRecentTurns(messages)
+  const historyParams = llmContext.history.map((m) => ({ role: m.role, content: m.content }) as ChatCompletionMessageParam)
+  // Working Set 放在最新一条用户消息之前（靠近当前问题，抗 lost-in-the-middle），前面的历史前缀保持稳定
+  const workingSetParams: ChatCompletionMessageParam[] = llmContext.workingSet ? [{ role: 'system', content: llmContext.workingSet }] : []
   const conversation: ChatCompletionMessageParam[] = [
     { role: 'system', content: systemPrompt },
     ...(priorCheckpoint?.collected.length ? [{ role: 'system', content: buildResumeContextNote(priorCheckpoint.collected) } as ChatCompletionMessageParam] : []),
-    ...buildLlmContext(messages).map((m) => ({ role: m.role, content: m.content }) as ChatCompletionMessageParam),
+    ...historyParams.slice(0, -1),
+    ...workingSetParams,
+    ...historyParams.slice(-1),
   ]
 
   const collected: CollectedCapabilityResult[] = [...(priorCheckpoint?.collected ?? [])]
@@ -834,7 +893,7 @@ export async function runAgentOrchestrator(
    *  自己身上，由 runDatasetsOf 现读——两件事分开之后，正常多轮追问不会再丢权威来源标记。 */
   const runDatasetIds = new Set<string>([
     ...(priorCheckpoint?.collected ?? []).map((c) => c.datasetId).filter((id): id is string => Boolean(id)),
-    ...messages.flatMap((m) => Object.keys(m.metadata?.datasetFields ?? {})),
+    ...messages.flatMap((m) => m.metadata?.datasetIds ?? []),
   ])
   // 生产是多核 cluster：这些数据集可能是在别的 worker 上登记的，先补水到本进程，
   // 后续读取（包括读它们的 provenance）继续走同步路径
@@ -852,7 +911,7 @@ export async function runAgentOrchestrator(
    * 自动配图挑的数据源也跟着变。
    */
   type DecisionOutcome =
-    | { kind: 'tool'; toolCallId: string; content: string; apply?: () => void }
+    | { kind: 'tool'; toolCallId: string; content: string; apply?: () => void; note: OutcomeNote }
     /** 执行途中用户请求了暂停：由主循环统一收尾，同一批里已经跑完的回写照样保留进 checkpoint */
     | { kind: 'paused' }
 
@@ -866,6 +925,7 @@ export async function runAgentOrchestrator(
       kind: 'tool',
       toolCallId: decision.toolCallId,
       content: JSON.stringify({ error }),
+      note: { summary: error, failed: true },
     })
 
     if (decision.action === 'analyze_dataset') {
@@ -899,10 +959,19 @@ export async function runAgentOrchestrator(
       // rowsLabels 是模型按 codeGenReducer 系统提示规则 9 给这批字段现起的中文短标签（只有写这段代码的
       // 模型自己知道 total/passRate 这类现场起的字段名是什么意思）——登记数据集时带上，导出成文件时才能
       // 生成看得懂的表头（见 datasetExport.ts 的 toCsv），不是事后去猜字段名拼语义。
+      // origin 随数据集一起存：下一轮追问时模型凭它认出"这份分析结果是对哪些数据、算的什么"，不用从散文里反推
+      const analysisOrigin = truncateTitle(
+        `analyze_dataset(输入=[${decision.datasetIds.join(', ')}]${decision.metricTerms.length ? `，口径=${decision.metricTerms.join('、')}` : ''})：${decision.question}`,
+        ORIGIN_MAX_CHARS,
+      )
       const resultDatasetId = extractedSheets
-        ? registerMultiSheetDataset(extractedSheets)
+        ? registerMultiSheetDataset(extractedSheets, undefined, analysisOrigin)
         : resultRows?.length
-          ? registerDataset(toStringRows(resultRows), fillMissingFieldDescriptions(toStringRows(resultRows), exportable?.labels ?? {}))
+          ? registerDataset(
+              toStringRows(resultRows),
+              fillMissingFieldDescriptions(toStringRows(resultRows), exportable?.labels ?? {}),
+              { origin: analysisOrigin },
+            )
           : undefined
       const resultDatasetHint = resultDatasetId
         ? `这次分析的结果已登记为新数据集 datasetId=${resultDatasetId}` +
@@ -933,6 +1002,7 @@ export async function runAgentOrchestrator(
           kind: 'tool',
           toolCallId: decision.toolCallId,
           content: wrapUntrustedData({ ok: true, result: analyzed.result, ...(hints.length ? { hint: hints.join(' ') } : {}) }),
+          note: { summary: `分析完成${resultDatasetId ? `，结果登记为数据集 ${resultDatasetId}` : ''}`, datasetId: resultDatasetId },
           apply: () => {
             collected.push(entry)
             if (resultDatasetId) {
@@ -956,6 +1026,7 @@ export async function runAgentOrchestrator(
         kind: 'tool',
         toolCallId: decision.toolCallId,
         content: wrapUntrustedData({ ok: false, error: analyzed.error }),
+        note: { summary: analyzed.error, failed: true },
         apply: gap ? () => void (pendingFieldGap = gap) : undefined, // 覆盖式更新，以最近一次失败为准
       }
     }
@@ -988,7 +1059,12 @@ export async function runAgentOrchestrator(
       if (isJoinError(joined)) return toolError(joined.error)
       // 合并结果不带 provenance：它不再是任何标识的权威来源（inner join 会丢行、1:N 会把左边的行
       // 复制多份），行主键也不再唯一，继续拿它当"核对过的真实值"会把那道校验稀释掉
-      const joinedDatasetId = registerDataset(joined.rows, joined.fieldDescriptions)
+      const joinedDatasetId = registerDataset(joined.rows, joined.fieldDescriptions, {
+        origin: truncateTitle(
+          `join_datasets(${decision.joinType})：左=${decision.leftDatasetId}[${decision.leftKeyFields.join(',')}] 右=${decision.rightDatasetId}[${decision.rightKeyFields.join(',')}]`,
+          ORIGIN_MAX_CHARS,
+        ),
+      })
       const renameNote = Object.keys(joined.renamedRightFields).length
         ? `右边以下字段跟左边同名，已改名避免覆盖：${Object.entries(joined.renamedRightFields)
             .map(([from, to]) => `${from}→${to}`)
@@ -1025,6 +1101,7 @@ export async function runAgentOrchestrator(
           rightUnmatchedCount: joined.rightUnmatchedCount,
           hint: `合并结果已登记为新数据集 datasetId=${joinedDatasetId}，对这个 datasetId 调用 analyze_dataset 做后续统计。${renameNote}${unmatchedNote}`,
         }),
+        note: { summary: `合并出 ${joined.rows.length} 行（匹配 ${joined.matchedPairCount} 对），登记为数据集 ${joinedDatasetId}`, datasetId: joinedDatasetId },
         apply: () => {
           datasetTitles.set(joinedDatasetId, entry.datasetTitle ?? '合并数据集')
           collected.push(entry)
@@ -1086,6 +1163,9 @@ export async function runAgentOrchestrator(
               }
             : { ok: false, error: exported.error },
         ),
+        note: exported.ok
+          ? { summary: `已导出 ${exported.exportFile.filename}（${exported.exportFile.rowCount} 行）` }
+          : { summary: exported.error, failed: true },
         apply: () => {
           if (exported.ok) {
             exportFile = exported.exportFile
@@ -1153,6 +1233,7 @@ export async function runAgentOrchestrator(
           kind: 'tool',
           toolCallId: decision.toolCallId,
           content: wrapUntrustedData(fetched.result),
+          note: { summary: '直接得到已计算好的结果' },
           apply: () => {
             if (clearsFieldGap) pendingFieldGap = undefined
             collected.push(entry)
@@ -1162,7 +1243,10 @@ export async function runAgentOrchestrator(
       // 注意：存进 registerDataset 的必须是未裁剪的全量 rows——这批数据后面会原样喂给 vm 沙箱做真实统计
       // 计算（见 analyzeDataset/codeGenReducer），裁剪字段长度会让涉及这些字段的计算结果悄悄算错，
       // 且不会有任何 caveat 提示。裁剪只能加在"展示给模型看的样例"这一层，下面单独对 sampleRows 处理。
-      const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions, { producedBy: capability.id })
+      const datasetId = registerDataset(fetched.rows, fetched.fieldDescriptions, {
+        provenance: { producedBy: capability.id },
+        origin: truncateTitle(`${capability.id}(${JSON.stringify(validated.params)})`, ORIGIN_MAX_CHARS),
+      })
       const description = describeDataset(datasetId)
       // 不管模型后面有没有调用 analyze_dataset，这条数据集本身必须先留一份"摘要"进 collected——
       // 否则模型只是看了样例就直接 finish_answer（小批量查询常见：样例就是全部数据，模型会
@@ -1186,6 +1270,7 @@ export async function runAgentOrchestrator(
         kind: 'tool',
         toolCallId: decision.toolCallId,
         content: wrapUntrustedData(description ? { ...description, sampleRows: sanitizedSampleRows } : description),
+        note: { summary: `取到 ${fetched.rows.length} 行，登记为数据集 ${datasetId}`, datasetId },
         apply: () => {
           if (clearsFieldGap) pendingFieldGap = undefined
           runDatasetIds.add(datasetId)
@@ -1246,7 +1331,7 @@ export async function runAgentOrchestrator(
         const results = annotateComputedBy(collected)
         const chartableRows = pickChartableRows(results)
         const [report, visualization] = await Promise.all([
-          composeFinalReport(results, question, false, Boolean(chartableRows), exportFile, exportError),
+          composeFinalReport(results, question, false, Boolean(chartableRows), exportFile, exportError, recentTurns),
           chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
         ])
         return { status: 'done', report, results, visualization, exportFile }
@@ -1274,6 +1359,13 @@ export async function runAgentOrchestrator(
     // 回写按决策顺序，不按谁先返回（见 DecisionOutcome 的注释）；暂停也要等这一批的回写落完再收尾，
     // 不然已经跑完的取数结果不会进 checkpoint，用户继续问时又得重查一遍
     for (const outcome of outcomes) if (outcome.kind === 'tool') outcome.apply?.()
+    outcomes.forEach((outcome, i) => {
+      if (outcome.kind !== 'tool') return
+      // "本轮已执行过"是调度层的噪音，不是这一轮真做过/失败过的事，别留进跨轮记录误导下一轮
+      if (outcome.note.summary === DUPLICATE_CALL_MESSAGE) return
+      const { tool, args } = describeActionForRecord(executable[i]!)
+      actions.push({ tool, args, ...outcome.note })
+    })
     if (outcomes.some((outcome) => outcome.kind === 'paused')) return { status: 'paused', summary: buildPausedSummary(collected), collected }
     for (const outcome of outcomes) if (outcome.kind === 'tool') toolResults.set(outcome.toolCallId, outcome.content)
     // tool 结果按 tool_calls 的原顺序回写，跟上面谁先执行完无关
@@ -1301,7 +1393,7 @@ export async function runAgentOrchestrator(
   const results = annotateComputedBy(collected)
   const chartableRows = pickChartableRows(results)
   const [report, visualization] = await Promise.all([
-    composeFinalReport(results, question, true, Boolean(chartableRows), exportFile, exportError),
+    composeFinalReport(results, question, true, Boolean(chartableRows), exportFile, exportError, recentTurns),
     chartableRows ? generateVisualization(chartableRows, question, emit) : Promise.resolve(undefined),
   ])
   return { status: 'done', report, results, visualization, exportFile }

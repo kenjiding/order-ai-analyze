@@ -145,7 +145,7 @@ const FIELD_LABELS: Record<string, string> = {
   ...Object.fromEntries(Object.entries(CENTER_WAYBILL_QUERY_COLUMN_MAP).map(([zh, field]) => [field, zh])),
   scanDate: '入站时间（到件扫描时间），ND 时效的起点',
   operator: '入站操作人（分拣员/小工，不是派件司机）',
-  clientCodeBrand: '平台归属：temu/shein/local/other，已算好',
+  clientCodeBrand: '平台归属：temu/shein/local/other',
   deliveryTime: '派件时间（墨尔本本地时间）',
   signDate: '签收时间（墨尔本本地时间）',
   deliveryTimeLocal: '派件时间（派件站点所在州的当地时间）',

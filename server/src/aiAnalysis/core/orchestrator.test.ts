@@ -20,7 +20,7 @@ import { registerDataset } from './datasetAnalyzer'
 const resolveOne = (message: OrchestratorModelMessage | undefined, ids: ReadonlySet<string>) => resolveOrchestratorDecisions(message, ids)[0]
 
 test('runDatasetsOf：权威来源的依据从数据集自己的出处读，所以上一轮登记的数据集本轮照样认得出', () => {
-  const fromCapability = registerDataset([{ value: 'ADL' }], {}, { producedBy: 'stationQuery' })
+  const fromCapability = registerDataset([{ value: 'ADL' }], {}, { provenance: { producedBy: 'stationQuery' } })
   const derived = registerDataset([{ supplier: 'S1' }], {})
   assert.deepEqual(
     runDatasetsOf([fromCapability, derived, 'expired-or-never-existed']),

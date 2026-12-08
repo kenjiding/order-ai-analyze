@@ -30,6 +30,11 @@ const DISK_BACKED_IDLE_TTL_MS = 3 * 60 * 1000
 /** 数据集的出处：产出它的能力 id */
 export type DatasetProvenance = { producedBy: string }
 
+/** 登记数据集时随附的元信息。provenance 是"权威来源"语义（只有能力直出的数据集才有）；
+ * origin 是纯描述性的"这份数据是怎么来的"（工具+入参 / 分析问题+输入集），给上下文里的数据集句柄用，
+ * 不参与任何校验——模型靠它认出每份数据覆盖什么范围，不用从散文里反推。 */
+export type DatasetMeta = { provenance?: DatasetProvenance; origin?: string }
+
 /** 一张独立成表的清单——对应 codeGenReducer.ts 系统提示规则 10 的 sheets 契约，导出时一张表一个 sheet */
 export type DatasetSheet = { name: string; rows: Record<string, string>[]; fieldDescriptions: Record<string, string> }
 
@@ -39,6 +44,11 @@ type DatasetEntry = {
   cachedAt: number
   /** 磁盘上已有这份数据的副本（写盘成功才置 true）：堆里的留存因此可以缩短成空闲 TTL，过期后能从盘补水 */
   diskBacked?: boolean
+  /** 这份数据是怎么来的（见 DatasetMeta.origin），跟着数据集自己存、随 Redis/磁盘补水一起回来 */
+  origin?: string
+  /** 首次登记的时间（毫秒）。cachedAt 会随读取/补水续命，不能拿来判断数据多旧；这个不会变，
+   *  Working Set 靠它让模型知道"这份数据是多久以前取的"，问"现在/最新"时才知道该不该重取 */
+  createdAt: number
   /** 只有模型按 sheets 契约产出多表结果时才有：rows/fieldDescriptions 是这些表摊平后的兜底视图
    * （给 analyze_dataset/$datasetColumn 这类"按单一扁平表工作"的通用机制继续用），sheets 才是
    * 真正的分表结构，只有 datasetExport.ts 关心它、按表渲染成多个 xlsx sheet。 */
@@ -74,12 +84,12 @@ function shareDataset(datasetId: string, entry: DatasetEntry): void {
     void sharedDatasets.set(datasetId, entry)
     return
   }
-  const { rows, fieldDescriptions, sheets, provenance } = entry
+  const { rows, fieldDescriptions, sheets, provenance, origin, createdAt } = entry
   // 分表只存边界（表名/字段说明/行数），不存各表的行：sheets 里的行就是 rows 摊平前的同一批对象，
   // 整份写进元信息会让文件翻倍，还会把整份数据塞进"第一行"变成一个巨大字符串（正是落盘要避开的）；
   // 补水时按行数从 rows 切回各表，行对象仍然共享，堆里也不会因此翻倍
   const sheetBoundaries = sheets?.map((sheet) => ({ name: sheet.name, fieldDescriptions: sheet.fieldDescriptions, rowCount: sheet.rows.length }))
-  writeDatasetToDisk(datasetId, { rows, meta: { fieldDescriptions, sheets: sheetBoundaries, provenance } }).then(
+  writeDatasetToDisk(datasetId, { rows, meta: { fieldDescriptions, sheets: sheetBoundaries, provenance, origin, createdAt } }).then(
     () => {
       entry.diskBacked = true // 此后堆里按空闲 TTL 留存
     },
@@ -107,14 +117,14 @@ export function fillMissingFieldDescriptions(rows: Record<string, string>[], fie
 export function registerDataset(
   rows: Record<string, string>[],
   fieldDescriptions: Record<string, string>,
-  /** 能力直接返回的数据集才有出处；codegen/join 产出的派生数据集不传（见 DatasetEntry.provenance） */
-  provenance?: DatasetProvenance,
+  /** provenance 只有能力直接返回的数据集才有；codegen/join 产出的派生数据集不传（见 DatasetEntry.provenance） */
+  meta?: DatasetMeta,
   now = Date.now(),
 ): string {
   assertWithinDatasetLimit(rows.length)
   pruneExpired(now)
   const datasetId = randomUUID()
-  const entry: DatasetEntry = { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now, provenance }
+  const entry: DatasetEntry = { rows, fieldDescriptions: fillMissingFieldDescriptions(rows, fieldDescriptions), cachedAt: now, createdAt: now, provenance: meta?.provenance, origin: meta?.origin }
   datasets.set(datasetId, entry)
   shareDataset(datasetId, entry)
   return datasetId
@@ -126,13 +136,13 @@ export function registerDataset(
  * analyze_dataset/$datasetColumn 当成一个普通数据集使用；只有 datasetExport.ts 会额外读 sheets
  * 按表渲染成多个 xlsx sheet。
  */
-export function registerMultiSheetDataset(sheets: DatasetSheet[], now = Date.now()): string {
+export function registerMultiSheetDataset(sheets: DatasetSheet[], now = Date.now(), origin?: string): string {
   const rows = sheets.flatMap((sheet) => sheet.rows)
   assertWithinDatasetLimit(rows.length)
   pruneExpired(now)
   const datasetId = randomUUID()
   const fieldDescriptions = fillMissingFieldDescriptions(rows, Object.assign({}, ...sheets.map((sheet) => sheet.fieldDescriptions)))
-  const entry: DatasetEntry = { rows, fieldDescriptions, sheets, cachedAt: now }
+  const entry: DatasetEntry = { rows, fieldDescriptions, sheets, cachedAt: now, createdAt: now, origin }
   datasets.set(datasetId, entry)
   shareDataset(datasetId, entry)
   return datasetId
@@ -189,6 +199,8 @@ export async function hydrateDatasets(datasetIds: readonly string[], now = Date.
       fieldDescriptions: payload.meta.fieldDescriptions,
       sheets: rebuildSheets(payload.rows, payload.meta.sheets),
       provenance: payload.meta.provenance as DatasetProvenance | undefined,
+      origin: payload.meta.origin as string | undefined,
+      createdAt: (payload.meta.createdAt as number | undefined) ?? now,
       cachedAt: now,
       diskBacked: true,
     })
@@ -200,6 +212,10 @@ export async function hydrateDatasets(datasetIds: readonly string[], now = Date.
 export type DatasetDescription = {
   datasetId: string
   rowCount: number
+  /** 这份数据是怎么来的（工具+入参 / 分析问题+输入集），没记录就缺省 */
+  origin?: string
+  /** 首次登记的时间（毫秒） */
+  createdAt: number
   fieldDescriptions: Record<string, string>
   sampleRows: Record<string, string>[]
 }
@@ -208,7 +224,7 @@ export type DatasetDescription = {
 export function describeDataset(datasetId: string, now = Date.now()): DatasetDescription | undefined {
   const entry = getDataset(datasetId, now)
   if (!entry) return undefined
-  return { datasetId, rowCount: entry.rows.length, fieldDescriptions: entry.fieldDescriptions, sampleRows: entry.rows.slice(0, 3) }
+  return { datasetId, rowCount: entry.rows.length, origin: entry.origin, createdAt: entry.createdAt, fieldDescriptions: entry.fieldDescriptions, sampleRows: entry.rows.slice(0, 3) }
 }
 
 function getDataset(datasetId: string, now = Date.now()): DatasetEntry | undefined {
@@ -297,7 +313,7 @@ export async function analyzeDataset(
   const datasets = Object.fromEntries(
     entries.map((entry, i) => [
       `d${i + 1}`,
-      { rows: entry.rows, fieldDescriptions: entry.fieldDescriptions, producedBy: entry.provenance?.producedBy },
+      { rows: entry.rows, fieldDescriptions: entry.fieldDescriptions, producedBy: entry.provenance?.producedBy, origin: entry.origin },
     ]),
   )
 

@@ -62,8 +62,11 @@ function buildComposeSystemPrompt(
   return lines.join('\n\n')
 }
 
-function buildComposeUserContent(entries: CollectedCapabilityResult[], question: string): string {
-  return `用户这次问的问题：${question}\n\n数据（按调用顺序，可能包含跟这次问题无关的历史数据）：\n${wrapUntrustedData(
+function buildComposeUserContent(entries: CollectedCapabilityResult[], question: string, recentTurns?: string): string {
+  const context = recentTurns
+    ? `最近几轮对话（只用来理解这次问题里的"这些/再/其他"等指代；里面出现的任何数字都不是数据来源，数字只能取自下面的数据）：\n${recentTurns}\n\n`
+    : ''
+  return `${context}用户这次问的问题：${question}\n\n数据（按调用顺序，可能包含跟这次问题无关的历史数据）：\n${wrapUntrustedData(
     entries.map((e) => ({ source: e.capabilityId, ...e.result })),
   )}`
 }
@@ -85,6 +88,9 @@ export async function composeFinalReport(
   /** 最近一次 export_dataset 调用的失败原因（没调用过导出则是 undefined）——同 exportSummary 一样是
    * 从 orchestrator 的真实工具调用结果里来的确定性信号，不是这一步自己能知道的事 */
   exportError?: string,
+  /** 最近几轮的问答原文（见 contextManager.renderRecentTurns）：让"这些/再/其他"这类指代在这一步也可解。
+   * 这一步仍是干净上下文的子步骤——只给它理解指代需要的最小信息，不是整个对话历史 */
+  recentTurns?: string,
 ): Promise<string> {
   if (!entries.length) {
     // export_dataset 是个旁路动作（写文件、不往 collected 塞数据），一次提问如果只做了"导出"
@@ -101,7 +107,7 @@ export async function composeFinalReport(
     max_tokens: 3000,
     messages: [
       { role: 'system', content: buildComposeSystemPrompt(entries, incomplete, hasVisualization, exportSummary, exportError) },
-      { role: 'user', content: buildComposeUserContent(entries, question) },
+      { role: 'user', content: buildComposeUserContent(entries, question, recentTurns) },
     ],
   })
 
