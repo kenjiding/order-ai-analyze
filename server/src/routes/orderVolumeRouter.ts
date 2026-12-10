@@ -9,6 +9,7 @@ import {
   latestOrderVolumeDates,
   listOrderVolumeClients,
   listOrderVolumeConfigs,
+  queryOrderVolumeHealth,
   queryOrderVolumeTrend,
   saveOrderVolumeStations,
   type TrendDim,
@@ -53,6 +54,22 @@ const userId = (req: Request) => (req as AuthenticatedRequest).authUser?.id ?? n
 
 /** 当前账号可见的站点配置（同州共享，超管全部） */
 const visibleConfigs = (req: Request) => listOrderVolumeConfigs(userRegion(req), isSuperAdmin(req))
+
+/** query.stations 与可见站点取交集；不传 = 全部可见站点 */
+async function selectedStations(req: Request): Promise<string[]> {
+  const visible = (await visibleConfigs(req)).map((c) => c.stationCode)
+  const wanted = String(req.query.stations ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+  return wanted.length ? wanted.filter((c) => visible.includes(c)) : visible
+}
+
+orderVolumeRouter.get('/health', async (req: Request, res: Response) => {
+  try {
+    return res.json(await queryOrderVolumeHealth(await selectedStations(req)))
+  } catch (err) {
+    console.error('[order-volume] 健康度查询失败:', err)
+    return res.status(500).json({ error: '查询失败' })
+  }
+})
 
 orderVolumeRouter.get('/stations', async (req: Request, res: Response) => {
   const token = readImileTokenFromRequest(req)
@@ -106,9 +123,7 @@ orderVolumeRouter.get('/trend', async (req: Request, res: Response) => {
   // 默认单量前 10；按商家维度且勾选了商家时，勾几个就展示几条（上限 50）
   const topN = Math.min(Math.max(dim === 'client' ? clientCodes.length : 0, Number(req.query.topN) || 10), 50)
   try {
-    const visible = (await visibleConfigs(req)).map((c) => c.stationCode)
-    const wanted = String(req.query.stations ?? '').split(',').map((s) => s.trim()).filter(Boolean)
-    const stationCodes = wanted.length ? wanted.filter((c) => visible.includes(c)) : visible
+    const stationCodes = await selectedStations(req)
     const [trend, clients] = await Promise.all([
       queryOrderVolumeTrend({ stationCodes, ...range, grain, dim, topN, clientCodes }),
       listOrderVolumeClients(stationCodes, range.startDate, range.endDate),
@@ -116,6 +131,41 @@ orderVolumeRouter.get('/trend', async (req: Request, res: Response) => {
     return res.json({ ...trend, clients })
   } catch (err) {
     console.error('[order-volume] 趋势查询失败:', err)
+    return res.status(500).json({ error: '查询失败' })
+  }
+})
+
+/**
+ * 补数进度：当前可见站点里排队/执行中的任务，加上 query.ids 指定的任务（前端靠它拿到刚结束任务的结果）。
+ */
+orderVolumeRouter.get('/backfill/status', async (req: Request, res: Response) => {
+  const ids = new Set(String(req.query.ids ?? '').split(',').filter(Boolean))
+  try {
+    const visible = new Set((await visibleConfigs(req)).map((c) => c.stationCode))
+    const { rows } = await listJobs({ type: ORDER_VOLUME_BACKFILL_JOB_TYPE, limit: 100 })
+    const jobs = rows.flatMap((r) => {
+      const stationCode = String((r.payload as { stationCode?: unknown } | null)?.stationCode ?? '')
+      if (!visible.has(stationCode) || !(r.status === 'pending' || r.status === 'running' || ids.has(r.id))) return []
+      const progress = (r.progress ?? {}) as { step?: number; totalSteps?: number; label?: string }
+      const result = r.artifactPayload as { done?: unknown[]; failed?: unknown[]; skipped?: unknown[] } | null
+      return [
+        {
+          id: r.id,
+          stationCode,
+          status: r.status,
+          step: progress.step ?? 0,
+          totalSteps: progress.totalSteps ?? 0,
+          label: progress.label ?? '',
+          error: r.error,
+          done: result?.done?.length ?? 0,
+          failed: result?.failed?.length ?? 0,
+          skipped: result?.skipped?.length ?? 0,
+        },
+      ]
+    })
+    return res.json({ jobs })
+  } catch (err) {
+    console.error('[order-volume] 补数进度查询失败:', err)
     return res.status(500).json({ error: '查询失败' })
   }
 })
@@ -143,7 +193,7 @@ orderVolumeRouter.post('/backfill', async (req: Request, res: Response) => {
     const job = await enqueueJob({
       type: ORDER_VOLUME_BACKFILL_JOB_TYPE,
       regionCode,
-      payload: { stationCode, ...range },
+      payload: { stationCode, ...range, overwrite: body.overwrite === true },
       createdBy: userId(req),
       maxAttempts: 1,
     })

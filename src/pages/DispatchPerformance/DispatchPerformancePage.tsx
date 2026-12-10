@@ -51,7 +51,11 @@ export default function DispatchPerformancePage() {
         configs={v.configs}
         loading={v.loading}
         togglingIds={v.togglingIds}
-        onView={(config) => navigate(`/dispatch-performance/${config.id}`)}
+        onView={(config) =>
+          navigate(`/dispatch-performance/${config.id}`, {
+            state: { latestDispatchDate: config.latestDispatch?.arrivalDate },
+          })
+        }
         onEdit={v.openEditDrawer}
         onDelete={v.removeConfig}
         onToggleEnabled={(config, enabled) => void v.toggleEnabled(config, enabled)}

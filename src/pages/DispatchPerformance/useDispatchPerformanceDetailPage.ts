@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import dayjs, { type Dayjs } from 'dayjs'
 import { useTranslation } from 'react-i18next'
+import { useLocation } from 'react-router-dom'
 import { fetchDispatchPerformanceData } from './dispatchPerformanceApi'
 import type { DispatchPerformanceResult, WhitelistMode } from './dispatchPerformanceTypes'
 import { useSettleNow } from './useSettleNow'
 
-/** 默认区间：最近 7 天。结算最长滞后 4 天（周五到件→下周二），7 天能稳定看到几批完整数据 */
+/** 默认区间 7 天，截止到最近一个派签已结算的到件日；没从列表带来该日期时（直接打开链接、尚无派签结算）截止到昨天 */
 const DEFAULT_RANGE_DAYS = 7
 
 /**
@@ -17,10 +18,12 @@ export function useDispatchPerformanceDetailPage(configId: string | undefined) {
   const { t } = useTranslation('dispatchPerformance')
   const queryError = t('toast.queryError')
 
-  const [range, setRange] = useState<[Dayjs, Dayjs]>(() => [
-    dayjs().subtract(DEFAULT_RANGE_DAYS, 'day'),
-    dayjs().subtract(1, 'day'),
-  ])
+  const latestDispatchDate = (useLocation().state as { latestDispatchDate?: string } | null)
+    ?.latestDispatchDate
+  const [range, setRange] = useState<[Dayjs, Dayjs]>(() => {
+    const end = latestDispatchDate ? dayjs(latestDispatchDate) : dayjs().subtract(1, 'day')
+    return [end.subtract(DEFAULT_RANGE_DAYS - 1, 'day'), end]
+  })
   const [supplierKeys, setSupplierKeys] = useState<string[]>([])
   const [whitelistMode, setWhitelistMode] = useState<WhitelistMode>('include')
   const [result, setResult] = useState<DispatchPerformanceResult | null>(null)

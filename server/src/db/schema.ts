@@ -1471,6 +1471,18 @@ export const orderVolumeConfigs = pgTable(
 
 export type OrderVolumeConfig = typeof orderVolumeConfigs.$inferSelect
 
+/** 拉取成功记录：区分「当天没拉到」与「当天单量就是少」。detail_rows=0 视为不可信（见 completeDates）。 */
+export const orderVolumePulls = pgTable(
+  'order_volume_pulls',
+  {
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    statDate: varchar('stat_date', { length: 10 }).notNull(),
+    detailRows: integer('detail_rows').notNull().default(0),
+    pulledAt: timestamp('pulled_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.stationCode, table.statDate] })],
+)
+
 /**
  * 下单量日聚合：粒度 = 站点 × 下单日 × 商家 × 路由码 × 邮编，只存当天有单的组合，不存运单明细。
  * 日/周/月与商家/路由码/邮编维度都在查询时 date_trunc + GROUP BY 得到；

@@ -9,8 +9,9 @@ import { getGlobalImileToken } from '../feishu/globalImileToken'
 import { localDateInTz, localDatePlusDaysMs, localDateTimeInTz, resolveRegionTz } from '../imile/ausTimezone'
 import { normalizeImileToken } from '../imile/shared'
 import { claimScheduledSlot, releaseScheduledSlot } from '../jobs/scheduledClaim'
-import { aggregateOrderVolume } from './aggregate'
+import { aggregateOrderVolume, splitByCreateDate } from './aggregate'
 import { fetchOrderVolumeRows } from './fetchRows'
+import { listDates } from './periods'
 import { listEnabledOrderVolumeConfigs, replaceOrderVolumeDay } from './repository'
 
 const LABEL = '[order-volume]'
@@ -36,23 +37,35 @@ async function resolveToken(userIds: (string | null)[]): Promise<string> {
   return env ? normalizeImileToken(env) : ''
 }
 
-/** 拉取并覆盖写入某站点某一天；失败抛错（调用方决定释放时间槽/重试，不静默吞掉）。 */
-export async function syncOrderVolumeDay(input: {
+/** 一次导出拉一段日期，按天覆盖写入；失败抛错（调用方决定释放时间槽/重试，不静默吞掉）。 */
+export async function syncOrderVolumeRange(input: {
   stationCode: string
   regionCode: string
-  statDate: string
+  startDate: string
+  endDate: string
   userIds: (string | null)[]
-}): Promise<{ detailRows: number; groups: number }> {
+  /** 只写这些日期（跳过区间内已有数据的日子）；不传=区间内全部 */
+  onlyDates?: string[]
+}): Promise<{ date: string; detailRows: number; groups: number }[]> {
+  // 当天还没过完，拉下来会被记成「完整的一天」
+  if (input.endDate > yesterdayInTz(Date.now(), input.regionCode)) throw new Error(`${input.endDate} 还没结束，只能拉昨天及以前`)
   const token = await resolveToken(input.userIds)
   if (!token) throw new Error('缺少 iMile token，请先在「系统设置」里配置')
   const fetched = await fetchOrderVolumeRows({ token, ...input })
   if (!fetched.ok) throw new Error(fetched.message)
-  const agg = aggregateOrderVolume(fetched.rows)
-  await replaceOrderVolumeDay(input.stationCode, input.statDate, agg)
-  if (fetched.rows.length === 0) {
-    console.warn(`${LABEL} ${input.stationCode} ${input.statDate} 导出 0 行（可能当天确实无单，也可能导出被截断/权限问题）`)
+  // 整段 0 行多半是权限/导出异常：按失败处理（定时任务会重试），不能当成功
+  if (fetched.rows.length === 0) throw new Error('导出 0 行（请检查 token 对该站点的权限）')
+
+  const out: { date: string; detailRows: number; groups: number }[] = []
+  for (const [date, rows] of splitByCreateDate(fetched.rows, listDates(input.startDate, input.endDate))) {
+    if (input.onlyDates && !input.onlyDates.includes(date)) continue
+    const agg = aggregateOrderVolume(rows)
+    // 某天 0 行不写入：不覆盖掉已有数据，该日期保持原状（没数据的仍算缺）
+    if (rows.length === 0) console.warn(`${LABEL} ${input.stationCode} ${date} 导出 0 行，未写入`)
+    else await replaceOrderVolumeDay(input.stationCode, date, agg, rows.length)
+    out.push({ date, detailRows: rows.length, groups: agg.length })
   }
-  return { detailRows: fetched.rows.length, groups: agg.length }
+  return out
 }
 
 export async function runOrderVolumeDaily(now: Date = new Date()): Promise<void> {
@@ -72,10 +85,11 @@ export async function runOrderVolumeDaily(now: Date = new Date()): Promise<void>
       if (!(await claimScheduledSlot(jobKey, statDate))) continue
 
       try {
-        const r = await syncOrderVolumeDay({
+        const [r] = await syncOrderVolumeRange({
           stationCode: cfg.stationCode,
           regionCode: cfg.regionCode,
-          statDate,
+          startDate: statDate,
+          endDate: statDate,
           userIds: [cfg.updatedBy, cfg.createdBy],
         })
         lastFailAt.delete(failKey)

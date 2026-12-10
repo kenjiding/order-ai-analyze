@@ -14,6 +14,9 @@ export type Dim = 'total' | 'client' | 'route' | 'zip'
 export type TrendPoint = { period: string; key: string; label: string; waybills: number; pieces: number }
 export type TrendSeries = { key: string; label: string; waybills: number; pieces: number }
 export type TrendResult = {
+  periods: string[]
+  excluded: string[]
+  missingDates: string[]
   series: TrendSeries[]
   points: TrendPoint[]
   clients: { clientCode: string; clientName: string }[]
@@ -68,12 +71,56 @@ export async function fetchTrend(q: {
   return json<TrendResult>(await backendFetch(`/api/order-volume/trend?${p}`))
 }
 
-export async function backfill(stationCode: string, startDate: string, endDate: string): Promise<void> {
-  await json(
+/** reused=true：该站点已有排队/执行中的任务，本次提交没有生效 */
+export async function backfill(stationCode: string, startDate: string, endDate: string, overwrite: boolean): Promise<{ reused: boolean; job: { id: string } }> {
+  return json<{ reused: boolean; job: { id: string } }>(
     await backendFetch('/api/order-volume/backfill', {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ stationCode, startDate, endDate }),
+      body: JSON.stringify({ stationCode, startDate, endDate, overwrite }),
     }),
   )
+}
+
+export type BackfillJob = {
+  id: string
+  stationCode: string
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+  step: number
+  totalSteps: number
+  label: string
+  error: string | null
+  done: number
+  failed: number
+  skipped: number
+}
+
+export async function fetchBackfillStatus(ids: string[]): Promise<BackfillJob[]> {
+  const p = new URLSearchParams({ ids: ids.join(',') })
+  return (await json<{ jobs: BackfillJob[] }>(await backendFetch(`/api/order-volume/backfill/status?${p}`))).jobs
+}
+
+export type HealthStatus = 'alert' | 'watch' | 'ok' | 'new' | 'small'
+export type LostZip = { zipCode: string; baselineWeekly: number; recentWeekly: number }
+export type ClientHealth = {
+  clientCode: string
+  clientName: string
+  status: HealthStatus
+  recentDaily: number
+  baselineDaily: number
+  change: number | null
+  lowWeeks: number
+  consecutiveLow: number
+  lostZips: LostZip[]
+}
+export type HealthResult = {
+  asOf: string | null
+  needFrom: string | null
+  health: { totalChange: number | null; clients: ClientHealth[] } | null
+}
+
+export async function fetchHealth(stations: string[]): Promise<HealthResult> {
+  const p = new URLSearchParams()
+  if (stations.length) p.set('stations', stations.join(','))
+  return json<HealthResult>(await backendFetch(`/api/order-volume/health?${p}`))
 }

@@ -6,10 +6,13 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { getDb, schema } from '../db'
 import type { OrderVolumeConfig } from '../db/schema'
 import type { OrderVolumeAggRow } from './aggregate'
+import { buildHealth, HEALTH_WEEKS } from './health'
+import { addDays, completePeriods, listDates } from './periods'
 import { LEGACY_GLOBAL_SUPPLIER_REGION_CODE } from '../supplierPushConfigs'
 
-/** 保留半年 */
+/** 路由码/邮编明细保留半年；更早的压缩成「站点×日×商家」保留两年（要能看去年同期） */
 export const ORDER_VOLUME_RETENTION_DAYS = 180
+export const ORDER_VOLUME_SUMMARY_RETENTION_DAYS = 730
 const INSERT_CHUNK = 1000
 
 // ── 配置 ────────────────────────────────────────────────────────────────
@@ -78,7 +81,12 @@ export async function saveOrderVolumeStations(input: {
 // ── 日聚合写入 ──────────────────────────────────────────────────────────
 
 /** 覆盖某站点某天：先删后插放同一事务，重跑不会叠加，也不会残留上次多出来的组合。 */
-export async function replaceOrderVolumeDay(stationCode: string, statDate: string, rows: OrderVolumeAggRow[]): Promise<void> {
+export async function replaceOrderVolumeDay(
+  stationCode: string,
+  statDate: string,
+  rows: OrderVolumeAggRow[],
+  detailRows: number,
+): Promise<void> {
   await getDb().transaction(async (tx) => {
     await tx
       .delete(schema.orderVolumeDaily)
@@ -88,6 +96,13 @@ export async function replaceOrderVolumeDay(stationCode: string, statDate: strin
         .insert(schema.orderVolumeDaily)
         .values(rows.slice(i, i + INSERT_CHUNK).map((r) => ({ stationCode, statDate, ...r })))
     }
+    await tx
+      .insert(schema.orderVolumePulls)
+      .values({ stationCode, statDate, detailRows })
+      .onConflictDoUpdate({
+        target: [schema.orderVolumePulls.stationCode, schema.orderVolumePulls.statDate],
+        set: { detailRows, pulledAt: sql`now()` },
+      })
   })
 }
 
@@ -99,6 +114,10 @@ export type TrendDim = 'total' | 'client' | 'route' | 'zip'
 export type TrendPoint = { period: string; key: string; label: string; waybills: number; pieces: number }
 
 export type TrendResult = {
+  /** 实际展示的期（不完整的已剔除） */
+  periods: string[]
+  excluded: string[]
+  missingDates: string[]
   /** 维度值（按区间内合计降序，TopN 之外并入「其他」放最后） */
   series: { key: string; label: string; waybills: number; pieces: number }[]
   points: TrendPoint[]
@@ -116,7 +135,7 @@ export async function queryOrderVolumeTrend(input: {
   /** 在维度之外再按商家过滤（可多选，如「Temu 的邮编分布」）；不传=全部商家 */
   clientCodes?: string[]
 }): Promise<TrendResult> {
-  if (input.stationCodes.length === 0) return { series: [], points: [] }
+  if (input.stationCodes.length === 0) return { periods: [], excluded: [], missingDates: [], series: [], points: [] }
   const t = schema.orderVolumeDaily
   const d = sql`${t.statDate}::date`
   const period =
@@ -153,11 +172,67 @@ export async function queryOrderVolumeTrend(input: {
     .where(where)
     // total 维度的 key 是常量，Postgres 不允许把字符串常量放进 GROUP BY
     .groupBy(...(keyCol ? [period, key] : [period]))
-  return foldTopN(rows, input.topN)
+  const complete = await completeDates(input.stationCodes, input.startDate, input.endDate)
+  const span = completePeriods(input.grain, input.startDate, input.endDate, complete)
+  const shown = new Set(span.periods)
+  return { ...span, ...foldTopN(rows.filter((r) => shown.has(r.period)), input.topN) }
+}
+
+/**
+ * 区间内「所选站点全部拉到数据」的日期。导出 0 行按没拉到处理。
+ * ponytail: 站点真的整天 0 单会被当成缺数据；DC 站点基本不会出现。
+ */
+export async function completeDates(stationCodes: string[], startDate: string, endDate: string): Promise<Set<string>> {
+  const t = schema.orderVolumePulls
+  const rows = await getDb()
+    .select({ d: t.statDate })
+    .from(t)
+    .where(and(inArray(t.stationCode, stationCodes), sql`${t.statDate} >= ${startDate}`, sql`${t.statDate} <= ${endDate}`, sql`${t.detailRows} > 0`))
+    .groupBy(t.statDate)
+    .having(sql`count(*) = ${new Set(stationCodes).size}`)
+  return new Set(rows.map((r) => r.d))
+}
+
+// ── 商家健康 ────────────────────────────────────────────────────────────
+
+export async function queryOrderVolumeHealth(stationCodes: string[]) {
+  if (stationCodes.length === 0) return { asOf: null, needFrom: null, health: null }
+  const pulls = schema.orderVolumePulls
+  // 最近一个全部站点都有数据的日子
+  const [latest] = await getDb()
+    .select({ d: pulls.statDate })
+    .from(pulls)
+    .where(and(inArray(pulls.stationCode, stationCodes), sql`${pulls.detailRows} > 0`))
+    .groupBy(pulls.statDate)
+    .having(sql`count(*) = ${new Set(stationCodes).size}`)
+    .orderBy(desc(pulls.statDate))
+    .limit(1)
+  if (!latest) return { asOf: null, needFrom: null, health: null }
+
+  const asOf = latest.d
+  const from = addDays(asOf, -(HEALTH_WEEKS * 7 - 1))
+  const complete = await completeDates(stationCodes, from, asOf)
+  const validWeeks = Array.from({ length: HEALTH_WEEKS }, (_, i) =>
+    listDates(addDays(asOf, -7 * i - 6), addDays(asOf, -7 * i)).every((d) => complete.has(d)),
+  )
+  const t = schema.orderVolumeDaily
+  const rows = await getDb()
+    .select({
+      clientCode: t.clientCode,
+      zipCode: t.zipCode,
+      week: sql<number>`(${asOf}::date - ${t.statDate}::date) / 7`,
+      clientName: sql<string>`max(${t.clientName})`,
+      waybills: sql<number>`sum(${t.waybillCount})::int`,
+    })
+    .from(t)
+    .where(and(inArray(t.stationCode, stationCodes), sql`${t.statDate} >= ${from}`, sql`${t.statDate} <= ${asOf}`))
+    // week 带绑定参数，按列序号分组（重复写表达式 Postgres 会认为是两个不同的表达式）
+    .groupBy(t.clientCode, t.zipCode, sql`3`)
+  return { asOf, needFrom: from, health: buildHealth(rows, validWeeks) }
 }
 
 /** 纯函数：按区间合计取 TopN，其余并入「其他」。单测覆盖。 */
-export function foldTopN(rows: TrendPoint[], topN: number): TrendResult {
+export function foldTopN(rows: TrendPoint[], topN: number): Pick<TrendResult, 'series' | 'points'> {
   const totals = new Map<string, { key: string; label: string; waybills: number; pieces: number }>()
   for (const r of rows) {
     const acc = totals.get(r.key) ?? { key: r.key, label: r.label || r.key || '（空）', waybills: 0, pieces: 0 }
@@ -223,11 +298,31 @@ export async function latestOrderVolumeDates(stationCodes: string[]): Promise<Re
   return Object.fromEntries(rows.map((r) => [r.stationCode, r.d]))
 }
 
-export async function purgeOldOrderVolume(keepDays = ORDER_VOLUME_RETENTION_DAYS): Promise<number> {
-  const cutoff = new Date(Date.now() - keepDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
-  const deleted = await getDb()
+/** 返回处理掉的明细行数（压缩 + 过期删除） */
+export async function purgeOldOrderVolume(): Promise<number> {
+  const cutoff = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  const db = getDb()
+  const expire = cutoff(ORDER_VOLUME_SUMMARY_RETENTION_DAYS)
+  const deleted = await db
     .delete(schema.orderVolumeDaily)
-    .where(sql`${schema.orderVolumeDaily.statDate} < ${cutoff}`)
+    .where(sql`${schema.orderVolumeDaily.statDate} < ${expire}`)
     .returning({ id: schema.orderVolumeDaily.id })
-  return deleted.length
+  await db.delete(schema.orderVolumePulls).where(sql`${schema.orderVolumePulls.statDate} < ${expire}`)
+
+  // 单条语句内删明细、写汇总，不会出现删了没写上的中间态
+  const rolled = await db.execute(sql`
+    WITH gone AS (
+      DELETE FROM order_volume_daily
+      WHERE stat_date < ${cutoff(ORDER_VOLUME_RETENTION_DAYS)} AND (route_code <> '' OR zip_code <> '')
+      RETURNING *
+    ), ins AS (
+      INSERT INTO order_volume_daily AS t (station_code, stat_date, client_code, client_name, waybill_count, piece_count)
+      SELECT station_code, stat_date, client_code, max(client_name), sum(waybill_count)::int, sum(piece_count)::int
+      FROM gone GROUP BY station_code, stat_date, client_code
+      ON CONFLICT (station_code, stat_date, client_code, route_code, zip_code)
+      DO UPDATE SET waybill_count = t.waybill_count + excluded.waybill_count, piece_count = t.piece_count + excluded.piece_count
+    )
+    SELECT count(*)::int AS n FROM gone
+  `)
+  return deleted.length + Number((rolled[0] as { n?: number } | undefined)?.n ?? 0)
 }

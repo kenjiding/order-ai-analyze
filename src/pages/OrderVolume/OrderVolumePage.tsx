@@ -1,4 +1,4 @@
-import { Button, Card, DatePicker, Form, Radio, Select, Table } from 'antd'
+import { Button, Card, Checkbox, DatePicker, Form, Progress, Radio, Select, Table } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAppSettings } from '../../context/AppSettingsContext'
@@ -10,6 +10,7 @@ import {
   fetchDcStationOptions,
   fetchTrend,
   saveStations,
+  type BackfillJob,
   type Dim,
   type Grain,
   type OrderVolumeConfig,
@@ -17,18 +18,53 @@ import {
   type TrendResult,
 } from './orderVolumeApi'
 import { OrderVolumeChart, type LinePoint } from './OrderVolumeChart'
+import { OrderVolumeHealthCard } from './OrderVolumeHealthCard'
+import { useBackfillProgress } from './useBackfillProgress'
 
 const DIM_LABEL: Record<Dim, string> = { total: '总量', client: '商家', route: '路由码', zip: '邮编' }
 const FMT = 'YYYY-MM-DD'
 
-/** 日维度补齐没单的日子为 0（库里只存有单的组合）；周/月只补各序列缺的期 */
-function listPeriods(trend: TrendResult, grain: Grain, start: string, end: string): string[] {
-  if (grain === 'day') {
-    const out: string[] = []
-    for (let d = dayjs(start); !d.isAfter(dayjs(end)); d = d.add(1, 'day')) out.push(d.format(FMT))
-    return out
+/** 升序日期合并成连续区间，便于照着去补录 */
+function toRanges(dates: string[]): string {
+  const ranges: [string, string][] = []
+  for (const d of dates) {
+    const last = ranges[ranges.length - 1]
+    if (last && dayjs(last[1]).add(1, 'day').format(FMT) === d) last[1] = d
+    else ranges.push([d, d])
   }
-  return [...new Set(trend.points.map((p) => p.period))].sort()
+  return ranges.map(([a, b]) => (a === b ? a : `${a} ~ ${b}`)).join('、')
+}
+
+/** 缺数据的日期（今天及以后还没法补，不列），以及每个被剔除的周/月是因为缺数据还是被所选范围截断 */
+function GapNotice({ trend, grain, start, end }: { trend: TrendResult; grain: Grain; start: string; end: string }) {
+  const today = dayjs().format(FMT)
+  const missing = trend.missingDates.filter((d) => d < today)
+  const excluded = grain === 'day' ? [] : trend.excluded
+  if (missing.length === 0 && excluded.length === 0) return null
+  const unit = grain === 'week' ? '周' : '月'
+  return (
+    <div className="mb-2 text-xs text-amber-600">
+      {missing.length > 0 && (
+        <div>
+          缺数据 {missing.length} 天，可补录：{toRanges(missing)}（多站点时任一站点缺即算缺）
+        </div>
+      )}
+      {excluded.map((p) => {
+        const last = dayjs(p).endOf(grain === 'week' ? 'day' : 'month').add(grain === 'week' ? 6 : 0, 'day').format(FMT)
+        const lack = missing.filter((d) => d >= p && d <= last)
+        const reasons = [
+          lack.length > 0 && `缺 ${toRanges(lack)}`,
+          (p < start || last > end) && '超出所选日期范围',
+          last >= today && `本${unit}还没结束`,
+        ].filter(Boolean)
+        return (
+          <div key={p}>
+            已剔除 {p} ~ {last} 这一{unit}：{reasons.join('；')}
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 export default function OrderVolumePage() {
@@ -41,6 +77,10 @@ export default function OrderVolumePage() {
   const [picked, setPicked] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const [fillRange, setFillRange] = useState<[Dayjs, Dayjs] | null>(null)
+  const [overwrite, setOverwrite] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  /** 补数结束后 +1，让健康表和趋势图重新取数 */
+  const [dataVersion, setDataVersion] = useState(0)
 
   const loadConfigs = useCallback(async () => {
     try {
@@ -68,6 +108,9 @@ export default function OrderVolumePage() {
     return [...options, ...configs.filter((c) => !known.has(c.stationCode)).map((c) => ({ value: c.stationCode, label: c.stationName || c.stationCode }))]
   }, [options, configs])
 
+  /** 下拉里的勾选与已保存配置不一致：补数只认已保存的站点，需要先提示 */
+  const unsaved = picked.length !== configs.length || picked.some((code) => !configs.some((c) => c.stationCode === code))
+
   const onSave = async () => {
     setSaving(true)
     try {
@@ -83,13 +126,29 @@ export default function OrderVolumePage() {
   }
 
   const onBackfill = async () => {
+    if (unsaved) return showToast('站点有改动尚未保存，请先点「保存」再补数', 'warning')
     if (!fillRange) return showToast('请先选择补数日期区间', 'warning')
     const [s, e] = fillRange
-    const results = await Promise.allSettled(configs.map((c) => backfill(c.stationCode, s.format(FMT), e.format(FMT))))
+    setSubmitting(true)
+    const results = await Promise.allSettled(configs.map((c) => backfill(c.stationCode, s.format(FMT), e.format(FMT), overwrite)))
+    setSubmitting(false)
+    const ok = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
     const failed = results.filter((r) => r.status === 'rejected')
+    const busy = ok.filter((r) => r.reused).length
     if (failed.length) showToast(`${failed.length} 个站点补数入队失败：${(failed[0] as PromiseRejectedResult).reason?.message ?? ''}`, 'error')
-    else showToast('补数任务已提交，由后台逐天执行', 'success')
+    else if (busy) showToast(`${busy} 个站点还有补数任务在执行，本次对它们没有提交，请稍后再试`, 'warning')
+    progress.watch(ok.map((r) => r.job.id))
   }
+
+  const onBackfillFinished = (jobs: BackfillJob[]) => {
+    const sum = (key: 'done' | 'failed' | 'skipped') => jobs.reduce((n, j) => n + j[key], 0)
+    const broken = jobs.find((j) => j.status !== 'succeeded')
+    if (broken) showToast(`补数失败：${broken.error ?? broken.status}`, 'error')
+    else showToast(`补数完成：成功 ${sum('done')} 天，跳过 ${sum('skipped')} 天，失败 ${sum('failed')} 天`, sum('failed') ? 'warning' : 'success')
+    void loadConfigs()
+    setDataVersion((v) => v + 1)
+  }
+  const progress = useBackfillProgress(onBackfillFinished)
 
   // ── 趋势 ──
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(30, 'day'), dayjs().subtract(1, 'day')])
@@ -129,11 +188,12 @@ export default function OrderVolumePage() {
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void query()
-  }, [query])
+  }, [query, dataVersion])
 
   const { lineData, columns, rows } = useMemo(() => {
     if (!trend) return { lineData: [] as LinePoint[], columns: [], rows: [] as Record<string, string | number>[] }
-    const periods = listPeriods(trend, grain, range[0].format(FMT), range[1].format(FMT))
+    // 缺数据/不完整的期由后端剔除；剩下的期里没有某序列 = 当期确实 0 单
+    const { periods } = trend
     const val = new Map(trend.points.map((p) => [`${p.period}|${p.key}`, p[metric]]))
     const lineData: LinePoint[] = trend.series.flatMap((s) =>
       periods.map((period) => ({ period, label: s.label, value: val.get(`${period}|${s.key}`) ?? 0 })),
@@ -147,7 +207,7 @@ export default function OrderVolumePage() {
       ...trend.series.map((s) => ({ title: s.label, dataIndex: s.key, align: 'right' as const })),
     ]
     return { lineData, columns, rows }
-  }, [trend, grain, metric, range])
+  }, [trend, grain, metric])
 
   return (
     <div className="flex flex-col gap-4 p-4">
@@ -171,20 +231,41 @@ export default function OrderVolumePage() {
             </Button>
           </Form.Item>
           <Form.Item label="补数">
-            <DatePicker.RangePicker value={fillRange} onChange={(v) => setFillRange(v as [Dayjs, Dayjs] | null)} />
+            <div className="relative">
+              <DatePicker.RangePicker
+                value={fillRange}
+                disabled={progress.active}
+                disabledDate={(d) => !d.isBefore(dayjs(), 'day')}
+                onChange={(v) => setFillRange(v as [Dayjs, Dayjs] | null)}
+              />
+              {progress.active && (
+                <div className="absolute inset-0 z-10 flex items-center rounded-md bg-white/80 px-3" title={progress.label}>
+                  <Progress className="!m-0" percent={progress.percent} status="active" />
+                </div>
+              )}
+            </div>
           </Form.Item>
           <Form.Item>
-            <Button onClick={onBackfill} disabled={configs.length === 0}>
+            <Checkbox checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)}>
+              覆盖已有数据
+            </Checkbox>
+          </Form.Item>
+          <Form.Item>
+            <Button onClick={onBackfill} loading={submitting || progress.active} disabled={picked.length === 0 && configs.length === 0}>
               对已配置站点补数
             </Button>
           </Form.Item>
         </Form>
         <div className="mt-2 text-xs text-gray-500">
+          {progress.active && <div className="mb-1 text-blue-600">补数进行中 {progress.daysText}：{progress.label}（每批约几分钟，可以离开页面）</div>}
+          {unsaved && <span className="mr-2 text-amber-600">站点有改动尚未保存，点「保存」后生效。</span>}
           {configs.length === 0
             ? '尚未配置站点'
             : configs.map((c) => `${c.stationName || c.stationCode}（数据更新到 ${c.latestDate ?? '—'}）`).join('；')}
         </div>
       </Card>
+
+      <OrderVolumeHealthCard stations={stationFilter} refreshKey={dataVersion} />
 
       <Card title="下单量趋势">
         <div className="mb-3 flex flex-wrap items-center gap-3">
@@ -214,6 +295,8 @@ export default function OrderVolumePage() {
             options={(trend?.clients ?? []).map((c) => ({ value: c.clientCode, label: `${c.clientName || c.clientCode}（${c.clientCode}）` }))}
           />
         </div>
+        {trend && <GapNotice trend={trend} grain={grain} start={range[0].format(FMT)} end={range[1].format(FMT)} />}
+        <div className="mb-2 text-xs text-gray-500">超过 180 天的数据只保留到商家级，不能再按路由码/邮编拆分。</div>
         <OrderVolumeChart data={lineData} />
         <Table className="mt-3" loading={loading} rowKey="period" columns={columns} dataSource={rows} pagination={false} scroll={{ x: 'max-content' }} />
       </Card>

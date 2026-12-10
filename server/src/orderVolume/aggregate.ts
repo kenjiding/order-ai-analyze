@@ -45,3 +45,16 @@ export function aggregateOrderVolume(rows: Record<string, string>[]): OrderVolum
   }
   return [...map.values()]
 }
+
+/**
+ * 多天导出按「创建时间」拆回各下单日。出现区间外/缺失的日期说明口径假设不成立，直接报错而不是丢行。
+ */
+export function splitByCreateDate(rows: Record<string, string>[], dates: string[]): Map<string, Record<string, string>[]> {
+  const out = new Map(dates.map((d) => [d, [] as Record<string, string>[]]))
+  for (const r of rows) {
+    const bucket = out.get((r.createDate ?? '').trim().slice(0, 10))
+    if (!bucket) throw new Error(`导出行的创建时间「${r.createDate ?? ''}」不在 ${dates[0]}~${dates.at(-1)} 内`)
+    bucket.push(r)
+  }
+  return out
+}
