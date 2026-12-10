@@ -26,6 +26,8 @@ import {
   runDispatchPerformanceDailyStats,
 } from '../dispatch24hStats/dailyStatsJob'
 import { purgeOldDispatchPerformanceStats } from '../dispatch24hStats/repository'
+import { runOrderVolumeDaily } from '../orderVolume/dailyJob'
+import { purgeOldOrderVolume } from '../orderVolume/repository'
 import { INBOUND_INDEX_ADELAIDE_TZ } from '../imile/inboundWaybillIndex'
 import { purgeOldVendorDailyData } from '../vendorAnalysis/retention'
 import { purgeOldPushEngagementData } from '../feishu/pushEngagementRetention'
@@ -190,6 +192,17 @@ export function startJobScheduler(): { stop: () => void } {
   )
   void logDispatchPerformanceReadiness(dispatchPerformanceCron)
 
+  // 下单量监控：每分钟扫一遍，各站点按所属州本地时间 00:10 后拉昨天的下单量（00:10–06:00 失败补跑）
+  const orderVolumeTask = cron.schedule('* * * * *', async () => {
+    try {
+      await runOrderVolumeDaily()
+    } catch (err) {
+      console.error('[scheduler/order-volume] 同步异常:', err)
+    }
+  })
+  tasks.push(orderVolumeTask)
+  console.log('[scheduler] 已启动下单量监控同步任务 cron="* * * * *"（触发时刻 00:10，按各站点所属州本地时间）')
+
   // 供应商日报/分享链接 + 催派分享快照保留期清理：每日 06:30 阿德莱德
   const vendorReportRetentionCron = process.env.VENDOR_REPORT_RETENTION_CRON?.trim() || '30 6 * * *'
   const vendorReportRetentionCronValid = cron.validate(vendorReportRetentionCron)
@@ -240,6 +253,12 @@ export function startJobScheduler(): { stop: () => void } {
         }
       } catch (err) {
         console.error('[scheduler/dispatch-performance-retention] 清理异常:', err)
+      }
+      try {
+        const purged = await purgeOldOrderVolume()
+        if (purged > 0) console.log(`[scheduler/order-volume-retention] 已清理 ${purged} 条下单量日聚合`)
+      } catch (err) {
+        console.error('[scheduler/order-volume-retention] 清理异常:', err)
       }
       try {
         const { pushMessages, clickEvents } = await purgeOldPushEngagementData()

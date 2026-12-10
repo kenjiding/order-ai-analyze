@@ -56,6 +56,7 @@ const DispatchPerformanceDetailPage = lazy(
 )
 const ExitRateQueryPage = lazy(() => import('./pages/ExitRateQuery/ExitRateQueryPage'))
 const WeightStatPage = lazy(() => import('./pages/WeightStat/WeightStatPage'))
+const OrderVolumePage = lazy(() => import('./pages/OrderVolume/OrderVolumePage'))
 const ChaseDispatchPage = lazy(() => import('./pages/ChaseDispatch/ChaseDispatchPage'))
 const WorkOrderPushPage = lazy(() => import('./pages/WorkOrderPush/WorkOrderPushPage'))
 const AttendanceWorkTimePage = lazy(() => import('./pages/AttendanceWorkTime/AttendanceWorkTimePage'))
@@ -313,6 +314,14 @@ function AppRoutes() {
             element={
               <KeptPage cacheKey="page-weight-stat" name="weight-stat">
                 <WeightStatPage />
+              </KeptPage>
+            }
+          />
+          <Route
+            path="/order-volume"
+            element={
+              <KeptPage cacheKey="page-order-volume" name="order-volume">
+                <OrderVolumePage />
               </KeptPage>
             }
           />

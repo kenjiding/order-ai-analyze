@@ -29,6 +29,7 @@ import { dispatchAlarmRouter } from './routes/dispatchAlarmRouter'
 import { dispatchPerformanceRouter } from './routes/dispatchPerformanceRouter'
 import { exitRateQueryRouter } from './routes/exitRateQueryRouter'
 import { weightStatRouter } from './routes/weightStatRouter'
+import { orderVolumeRouter } from './routes/orderVolumeRouter'
 import { addressVerifyRouter } from './routes/addressVerifyRouter'
 import { dispatchAlarmPortalRouter } from './routes/dispatchAlarmPortalRouter'
 import { deliveringNotifyRouter } from './routes/deliveringNotifyRouter'
@@ -117,6 +118,7 @@ app.use('/api/dispatch-alarm', requireAuth, dispatchAlarmRouter)
 app.use('/api/dispatch-performance', requireAuth, dispatchPerformanceRouter)
 app.use('/api/exit-rate-query', requireAuth, exitRateQueryRouter)
 app.use('/api/weight-stat', requireAuth, weightStatRouter)
+app.use('/api/order-volume', requireAuth, orderVolumeRouter)
 app.use('/api/address-verify', requireAuth, addressVerifyRouter)
 // 24小时派签告警外部门户：凭分享 token 查看未达标运单明细，不走登录鉴权
 app.use('/api/dispatch-alarm-portal', dispatchAlarmPortalRouter)

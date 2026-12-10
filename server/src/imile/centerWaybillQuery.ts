@@ -116,7 +116,13 @@ export function wideSearchWindow(): { startTime: string; endTime: string } {
   return { startTime: '2018-01-01 00:00:00', endTime: `${endDate} 23:59:59` }
 }
 
-export function buildQueryContent(input: { waybillNos: string[]; startTime: string; endTime: string }): string {
+export function buildQueryContent(input: {
+  waybillNos: string[]
+  startTime: string
+  endTime: string
+  /** 不传沿用 WAYBILL_QUERY_BATCH_SIZE；按日期区间导出（无单号）时调用方自己给更大的值 */
+  showCount?: number
+}): string {
   return JSON.stringify({
     waybillNos: input.waybillNos.join(','),
     referenceNos: '',
@@ -130,7 +136,7 @@ export function buildQueryContent(input: { waybillNos: string[]; startTime: stri
     // 抓包原值是 UI 表格当时的分页状态（20），不是导出行数上限；
     // 如果这个任务真的按 showCount 截断导出结果，20 会在单批 1000 个单号时丢数据，
     // 所以这里改成与单批单号数对齐，避免命中数超过 20 时被静默截断
-    showCount: WAYBILL_QUERY_BATCH_SIZE,
+    showCount: input.showCount ?? WAYBILL_QUERY_BATCH_SIZE,
     currentPage: 1,
   })
 }

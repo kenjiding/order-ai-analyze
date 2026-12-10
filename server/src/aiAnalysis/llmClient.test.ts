@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildAiAnalysisCompletionBody, buildResponsesBody, createAiAnalysisLlm } from './llmClient'
 
-const TOUCHED = ['AI_ANALYSIS_PROVIDER', 'AI_ANALYSIS_MODEL', 'OPENAI_API_KEY', 'OPENAI_API_BASE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_API_BASE', 'DEEPSEEK_AI_ANALYSIS_MODEL'] as const
+const TOUCHED = ['AI_ANALYSIS_PROVIDER', 'AI_ANALYSIS_MODEL', 'OPENAI_API_KEY', 'OPENAI_API_BASE', 'DEEPSEEK_API_KEY', 'DEEPSEEK_API_BASE', 'DEEPSEEK_AI_ANALYSIS_MODEL', 'COMPANY_LLM_API_KEY', 'COMPANY_LLM_API_BASE'] as const
 
 function withEnv(patch: Record<string, string | undefined>, fn: () => void) {
   const saved = Object.fromEntries(TOUCHED.map((key) => [key, process.env[key]]))
@@ -85,6 +85,28 @@ test('buildResponsesBody：带工具时走 Responses，推理仍是 medium', () 
   ])
 })
 
+test('buildAiAnalysisCompletionBody：Qwen3 只在带工具时关思考，写代码/报告保留思考', () => {
+  const thinking = (body: object) => (body as { enable_thinking?: boolean }).enable_thinking
+  const withTools = buildAiAnalysisCompletionBody('qwen3.7-flash', {
+    temperature: 0.2,
+    max_tokens: 256,
+    tools: [{ type: 'function', function: { name: 'finish_answer', parameters: { type: 'object' } } }],
+    tool_choice: 'required',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(withTools.max_tokens, 256)
+  assert.equal(withTools.temperature, 0.2)
+  assert.equal(thinking(withTools), false)
+  assert.equal(thinking(buildAiAnalysisCompletionBody('qwen3.7-flash', { messages: [{ role: 'user', content: '写 analyze 函数' }] })), undefined)
+  assert.equal(
+    thinking(buildAiAnalysisCompletionBody('deepseek-chat', {
+      tools: [{ type: 'function', function: { name: 'finish_answer', parameters: { type: 'object' } } }],
+      messages: [{ role: 'user', content: 'hi' }],
+    })),
+    undefined,
+  )
+})
+
 test('buildAiAnalysisCompletionBody：DeepSeek 仍发 max_tokens 和 temperature', () => {
   const body = buildAiAnalysisCompletionBody('deepseek-chat', {
     temperature: 0.2,
@@ -97,6 +119,42 @@ test('buildAiAnalysisCompletionBody：DeepSeek 仍发 max_tokens 和 temperature
   assert.equal(body.reasoning_effort, undefined)
 })
 
+test('createAiAnalysisLlm：公司网关走 Chat/Responses 的 /v1，模型名必填', () => {
+  withEnv(
+    {
+      AI_ANALYSIS_PROVIDER: 'company',
+      COMPANY_LLM_API_KEY: 'company-key',
+      COMPANY_LLM_API_BASE: 'https://llm.example.com/v1/chat/completions',
+      AI_ANALYSIS_MODEL: 'your-model',
+    },
+    () => {
+      const llm = createAiAnalysisLlm()
+      assert.equal(llm.model, 'your-model')
+      assert.equal(llm.client.baseURL, 'https://llm.example.com/v1')
+    },
+  )
+  withEnv(
+    {
+      AI_ANALYSIS_PROVIDER: 'company',
+      COMPANY_LLM_API_KEY: 'company-key',
+      COMPANY_LLM_API_BASE: 'https://llm.example.com/gateway',
+      AI_ANALYSIS_MODEL: 'your-model',
+    },
+    () => {
+      assert.equal(createAiAnalysisLlm().client.baseURL, 'https://llm.example.com/gateway/v1')
+    },
+  )
+  withEnv({ AI_ANALYSIS_PROVIDER: 'company', COMPANY_LLM_API_KEY: 'company-key', AI_ANALYSIS_MODEL: 'your-model' }, () => {
+    assert.throws(() => createAiAnalysisLlm(), /COMPANY_LLM_API_BASE/)
+  })
+  withEnv(
+    { AI_ANALYSIS_PROVIDER: 'company', COMPANY_LLM_API_KEY: 'company-key', COMPANY_LLM_API_BASE: 'https://llm.example.com' },
+    () => {
+      assert.throws(() => createAiAnalysisLlm(), /AI_ANALYSIS_MODEL/)
+    },
+  )
+})
+
 test('createAiAnalysisLlm：缺 key 或供应商写错时直接失败', () => {
   withEnv({ AI_ANALYSIS_PROVIDER: 'openai' }, () => {
     assert.throws(() => createAiAnalysisLlm(), /OPENAI_API_KEY/)
@@ -104,7 +162,10 @@ test('createAiAnalysisLlm：缺 key 或供应商写错时直接失败', () => {
   withEnv({}, () => {
     assert.throws(() => createAiAnalysisLlm(), /DEEPSEEK_API_KEY/)
   })
+  withEnv({ AI_ANALYSIS_PROVIDER: 'company' }, () => {
+    assert.throws(() => createAiAnalysisLlm(), /COMPANY_LLM_API_KEY/)
+  })
   withEnv({ AI_ANALYSIS_PROVIDER: 'claude', DEEPSEEK_API_KEY: 'sk-ds' }, () => {
-    assert.throws(() => createAiAnalysisLlm(), /只能是 openai 或 deepseek/)
+    assert.throws(() => createAiAnalysisLlm(), /只能是 openai、deepseek 或 company/)
   })
 })

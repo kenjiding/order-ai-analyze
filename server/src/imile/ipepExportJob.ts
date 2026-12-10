@@ -9,12 +9,12 @@ import { requestImileApi } from './client'
 import { buildImilePortalHeaders, type ImilePortalDefaults } from './portal'
 import { envFirstOr, isRecord, normalizeImileToken, sleep } from './shared'
 
-const ADD_EXPORT_URL = envFirstOr(['IMILE_IPEP_ADD_EXPORT_URL'], 'https://ds.imile.com/ipep/job/add_export')
-const GET_LIST_URL = envFirstOr(['IMILE_IPEP_GET_LIST_URL'], 'https://ds.imile.com/ipep/job/get_list')
-const GET_URL_BY_FILE_KEY_URL = envFirstOr(
-  ['IMILE_IPEP_GET_URL_BY_FILE_KEY_URL'],
-  'https://ds.imile.com/ipep/oss/get_url_by_file_key',
-)
+/** 导出三步接口默认走 ds（现有调用方行为不变）；page.ipepOrigin 显式指定时才换域名（如下单量监控走 dc）；env 优先。 */
+function ipepUrl(page: ImileExportJobPage, envKey: string, path: string): string {
+  return envFirstOr([envKey], `${page.ipepOrigin ?? DEFAULT_IPEP_ORIGIN}${path}`)
+}
+
+const DEFAULT_IPEP_ORIGIN = 'https://ds.imile.com'
 
 export type ImileExportJobError = { ok: false; status: number; message: string; rawText?: string }
 
@@ -22,6 +22,8 @@ export type ImileExportJobPage = {
   /** 环境变量前缀，如 IMILE_CLOSURE_EXPORT */
   envPrefix: string
   defaults: ImilePortalDefaults
+  /** 不传=ds.imile.com；传 https://dc.imile.com 等则 add_export/get_list/get_url_by_file_key 与 x-page-path 都走该域名 */
+  ipepOrigin?: string
 }
 
 function makeHeaders(token: string, page: ImileExportJobPage): Record<string, string> {
@@ -36,7 +38,7 @@ function makeHeaders(token: string, page: ImileExportJobPage): Record<string, st
     overrides: { userCode: envFirstOr([`${page.envPrefix}_USER_CODE`], '1') },
     extra: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      ...(pagePath ? { 'x-page-path': `https://ds.imile.com/#${pagePath}` } : {}),
+      ...(pagePath ? { 'x-page-path': `${page.ipepOrigin ?? DEFAULT_IPEP_ORIGIN}/#${pagePath}` } : {}),
     },
   })
 }
@@ -53,7 +55,7 @@ export async function createImileExportJob(
 ): Promise<{ ok: true; jobId: string; userCode: string } | ImileExportJobError> {
   const headers = makeHeaders(token, page)
   const result = await requestImileApi({
-    url: ADD_EXPORT_URL,
+    url: ipepUrl(page, 'IMILE_IPEP_ADD_EXPORT_URL', '/ipep/job/add_export'),
     method: 'POST',
     headers,
     bodyEncoding: 'form',
@@ -102,7 +104,7 @@ export async function checkImileExportJobStatus(
 ): Promise<ImileExportJobStatus> {
   const headers = makeHeaders(token, page)
   const result = await requestImileApi({
-    url: GET_LIST_URL,
+    url: ipepUrl(page, 'IMILE_IPEP_GET_LIST_URL', '/ipep/job/get_list'),
     method: 'POST',
     headers,
     bodyEncoding: 'form',
@@ -250,7 +252,7 @@ export async function fetchImileExportFileUrl(
   fileKey: string,
 ): Promise<{ ok: true; url: string } | ImileExportJobError> {
   const headers = makeHeaders(token, page)
-  const url = `${GET_URL_BY_FILE_KEY_URL}?fileKey=${encodeURIComponent(fileKey)}&bucketType=1`
+  const url = `${ipepUrl(page, 'IMILE_IPEP_GET_URL_BY_FILE_KEY_URL', '/ipep/oss/get_url_by_file_key')}?fileKey=${encodeURIComponent(fileKey)}&bucketType=1`
   const result = await requestImileApi({ url, method: 'GET', headers, label: '导出文件下载地址', retryBusy: false })
   if (!result.ok) {
     return { ok: false, status: result.status, message: result.message, rawText: result.rawText }

@@ -1448,3 +1448,63 @@ export const feishuOpenApiKeys = pgTable(
 )
 
 export type FeishuOpenApiKey = typeof feishuOpenApiKeys.$inferSelect
+
+/**
+ * 下单量监控：站点配置。一个站点一条，确认后每天 00:10（站点所属州本地时间）拉取昨天的下单量。
+ * 站点全局唯一：产出的是共享数据，同站点多条配置只会重复打 iMile。
+ */
+export const orderVolumeConfigs = pgTable(
+  'order_volume_configs',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    stationName: varchar('station_name', { length: 255 }).notNull().default(''),
+    regionCode: varchar('region_code', { length: 32 }).notNull().default(''),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('order_volume_configs_station_unique').on(table.stationCode)],
+)
+
+export type OrderVolumeConfig = typeof orderVolumeConfigs.$inferSelect
+
+/**
+ * 下单量日聚合：粒度 = 站点 × 下单日 × 商家 × 路由码 × 邮编，只存当天有单的组合，不存运单明细。
+ * 日/周/月与商家/路由码/邮编维度都在查询时 date_trunc + GROUP BY 得到；
+ * 新增度量 = 加 int 列，新增维度 = 加列并纳入唯一索引。
+ * 维度列 NOT NULL 默认空串，保证唯一索引在缺值时仍能 upsert。
+ */
+export const orderVolumeDaily = pgTable(
+  'order_volume_daily',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    /** 下单日（站点所属州本地日期），YYYY-MM-DD */
+    statDate: varchar('stat_date', { length: 10 }).notNull(),
+    clientCode: varchar('client_code', { length: 64 }).notNull().default(''),
+    clientName: varchar('client_name', { length: 255 }).notNull().default(''),
+    routeCode: varchar('route_code', { length: 64 }).notNull().default(''),
+    zipCode: varchar('zip_code', { length: 32 }).notNull().default(''),
+    city: varchar('city', { length: 128 }).notNull().default(''),
+    province: varchar('province', { length: 128 }).notNull().default(''),
+    /** 运单数（默认「下单量」口径） */
+    waybillCount: integer('waybill_count').notNull().default(0),
+    /** 件数（skuQty 之和） */
+    pieceCount: integer('piece_count').notNull().default(0),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('order_volume_daily_unique').on(
+      table.stationCode,
+      table.statDate,
+      table.clientCode,
+      table.routeCode,
+      table.zipCode,
+    ),
+    index('order_volume_daily_date_idx').on(table.statDate),
+    index('order_volume_daily_client_idx').on(table.stationCode, table.clientCode, table.statDate),
+  ],
+)

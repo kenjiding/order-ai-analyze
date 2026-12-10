@@ -3,6 +3,18 @@ import type { ChatCompletion, ChatCompletionCreateParamsNonStreaming, ChatComple
 import type { ResponseCreateParamsNonStreaming, ResponseInputItem } from 'openai/resources/responses/responses'
 import { createDeepSeekClient, createOpenAIClient } from '../openaiClient'
 
+/**
+ * SDK 的 baseURL 要停在 `/v1`，它自己再拼 `/chat/completions` 和 `/responses`。
+ * 文档页经常把完整路径贴出来，这里把这两种尾巴裁掉；没写 `/v1` 时补上。
+ */
+function companyLlmBaseUrl(raw: string): string {
+  let base = raw.trim().replace(/\/+$/, '')
+  base = base.replace(/\/chat\/completions$/i, '').replace(/\/responses$/i, '').replace(/\/+$/, '')
+  if (!/^https?:\/\//i.test(base)) throw new Error('COMPANY_LLM_API_BASE 必须是 http(s) 地址')
+  if (!/\/v1$/i.test(base)) base = `${base}/v1`
+  return base
+}
+
 export type AiAnalysisLlm = {
   client: OpenAI
   model: string
@@ -48,6 +60,9 @@ export function buildAiAnalysisCompletionBody(model: string, params: AiAnalysisC
   }
   if (reasoningEffort) body.reasoning_effort = reasoningEffort
   if (params.temperature != null && !reasoningEffort && !model.startsWith('gpt-6')) body.temperature = params.temperature
+  // Qwen3 思考模式下不保证遵守 tool_choice=required：实测拿到工具结果后会直接回正文，编排器只能当成待澄清。
+  // 只在带工具的调用上关；写代码、写报告这些不带工具的调用保留思考。
+  if (params.tools?.length && /qwen3/i.test(model)) (body as ChatCompletionCreateParamsNonStreaming & { enable_thinking?: boolean }).enable_thinking = false
   if (params.max_tokens != null) {
     if (usesMaxCompletionTokens(model)) body.max_completion_tokens = params.max_tokens + (reasoningEffort ? REASONING_TOKEN_HEADROOM : 0)
     else body.max_tokens = params.max_tokens
@@ -165,9 +180,14 @@ export function createAiAnalysisCompletion(llm: AiAnalysisLlm, params: AiAnalysi
  * AI 分析 agent 的对话客户端。调用方只认 OpenAI Chat Completions。
  *
  * - `AI_ANALYSIS_PROVIDER=openai`：`OPENAI_API_KEY`，base 用已有的 `OPENAI_API_BASE`（不设则官方）。
+ * - `AI_ANALYSIS_PROVIDER=company`：公司自建网关。鉴权是 `Authorization: Bearer`，
+ *   对话走 `/v1/chat/completions`，带工具且模型要推理时走 `/v1/responses`。
+ *   网关文档里的 Claude `/v1/messages` 和 Gemini `generateContent` 是同一网关的另外两种外壳，
+ *   这套 agent 的工具调用是 OpenAI function 格式，不走那两条。
+ *   `COMPANY_LLM_API_KEY`、`COMPANY_LLM_API_BASE`、`AI_ANALYSIS_MODEL` 都必填，密钥不进代码。
  * - 未设置或 `deepseek`：沿用现网 DeepSeek（`DEEPSEEK_API_KEY` / `DEEPSEEK_API_BASE`），DeepSeek 本身就是这套协议。
  *
- * 模型优先 `AI_ANALYSIS_MODEL`，否则各供应商自己的默认。
+ * 模型优先 `AI_ANALYSIS_MODEL`，否则各供应商自己的默认。公司网关没有默认模型名。
  */
 export function createAiAnalysisLlm(): AiAnalysisLlm {
   const provider = process.env.AI_ANALYSIS_PROVIDER?.trim().toLowerCase() || 'deepseek'
@@ -182,8 +202,20 @@ export function createAiAnalysisLlm(): AiAnalysisLlm {
     }
   }
 
+  if (provider === 'company') {
+    const apiKey = process.env.COMPANY_LLM_API_KEY?.trim()
+    if (!apiKey) throw new Error('未配置 COMPANY_LLM_API_KEY')
+    const base = process.env.COMPANY_LLM_API_BASE?.trim()
+    if (!base) throw new Error('未配置 COMPANY_LLM_API_BASE')
+    if (!modelOverride) throw new Error('公司网关必须配置 AI_ANALYSIS_MODEL')
+    return {
+      client: new OpenAI({ apiKey, baseURL: companyLlmBaseUrl(base) }),
+      model: modelOverride,
+    }
+  }
+
   if (provider !== 'deepseek') {
-    throw new Error(`AI_ANALYSIS_PROVIDER 只能是 openai 或 deepseek，当前是 ${provider}`)
+    throw new Error(`AI_ANALYSIS_PROVIDER 只能是 openai、deepseek 或 company，当前是 ${provider}`)
   }
 
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim()

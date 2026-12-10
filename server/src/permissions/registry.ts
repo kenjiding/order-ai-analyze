@@ -101,6 +101,13 @@ export const PERMISSION_REGISTRY: PermissionDefinition[] = [
     description: '按到件日统计包裹重量分布，支持自定义重量区间与正态分布对比',
     sortOrder: 39,
   },
+  {
+    key: 'menu:order-volume',
+    type: 'menu',
+    label: '下单量监控',
+    description: '按站点每日统计电商平台下单量，支持日/周/月与商家、路由码、邮编维度趋势',
+    sortOrder: 39,
+  },
   { key: 'menu:chase-dispatch', type: 'menu', label: '催派推送', description: '按滞留时间统计供应商滞留订单并定时推送催派', sortOrder: 39 },
   { key: 'menu:work-order-push', type: 'menu', label: '工单推送', description: '未处理工单定时推送提醒供应商', sortOrder: 39 },
   {

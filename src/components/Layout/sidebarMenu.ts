@@ -220,6 +220,14 @@ const groups: SidebarMenuGroup[] = [
         description: '按到件日统计包裹重量分布，支持自定义重量区间与正态分布对比',
       },
       {
+        id: 'order-volume',
+        path: '/order-volume',
+        permissionKey: 'menu:order-volume',
+        label: '下单量监控',
+        icon: TrendingUp,
+        description: '按站点每日统计电商平台下单量，支持日/周/月与商家、路由码、邮编维度趋势',
+      },
+      {
         id: 'chase-dispatch',
         path: '/chase-dispatch',
         permissionKey: 'menu:chase-dispatch',

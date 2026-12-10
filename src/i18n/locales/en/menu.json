@@ -39,6 +39,7 @@
     "dispatch-performance": "Exit & dispatch performance",
     "exit-rate-query": "Hub exit rate query",
     "weight-stat": "Package weight stats",
+    "order-volume": "Order volume monitor",
     "chase-dispatch": "Chase dispatch",
     "work-order-push": "Ticket push",
     "package-loss-monitor": "Lost parcel monitor",
