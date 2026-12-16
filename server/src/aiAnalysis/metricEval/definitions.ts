@@ -15,6 +15,7 @@ const QUESTIONS: Record<string, string> = {
   '2D': '这批运单的 2D 时效达标情况是什么？',
   '本地件次日签收': '这批运单里本地件的次日签收达标情况是什么？',
   'ND（5D及以上）': '这批运单的 5D 时效达标情况是什么？',
+  丢包率: '这个站点这段时间的丢包率是多少？',
 }
 
 export type MetricEvalTarget = { term: string; definition: string; question: string }

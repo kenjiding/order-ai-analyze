@@ -10,6 +10,9 @@
  * 生成好、入 git 的。拆完之后那些函数就不存在了，只有快照还在。
  */
 
+/** 没有逐单判定的口径（两个总数相除这类）：逐个字段比数字 */
+export type ScalarExpectation = Record<string, number> & { perRow?: undefined }
+
 /** 单条口径在这批数据上的期望结果 */
 export type MetricExpectation = {
   /** 达标数 */
@@ -33,9 +36,12 @@ export type MetricEvalFixture = {
   note: string
   /** 喂给 codeGenReducer 的字段说明，跟线上取数能力返回的同款 */
   fieldDescriptions: Record<string, string>
-  rows: Record<string, string>[]
-  /** key 是口径 term（口径登记表里的稳定 id） */
-  expected: Record<string, MetricExpectation>
+  /** 单份数据集的口径用 rows（等价于 datasets.d1） */
+  rows?: Record<string, string>[]
+  /** 要同时用几份数据集的口径（比如丢包率：分子、分母来自不同接口）用这个 */
+  datasets?: Record<string, { fieldDescriptions: Record<string, string>; rows: Record<string, string>[] }>
+  /** key 是口径 term（口径登记表里的稳定 id）；这份 fixture 不覆盖的口径不写 */
+  expected: Record<string, MetricExpectation | ScalarExpectation>
 }
 
 /** 一次「某口径 × 某 fixture × 第几遍」的比对结果 */

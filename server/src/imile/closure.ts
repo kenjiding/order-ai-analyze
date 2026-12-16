@@ -7,7 +7,7 @@ import {
 import { requestImileApi } from './client'
 import { buildImilePortalHeaders, IMILE_DS_ABNORMAL_EXPORT_PORTAL, IMILE_DS_CLOSURE_PORTAL } from './portal'
 import { readResultListRows, readResultObject } from './resultObject'
-import { fetchImileExportColumnValues } from './ipepExportJob'
+import { fetchImileExportColumnValues, fetchImileExportRows, type ExportJobPollOptions } from './ipepExportJob'
 
 export type ClosureVendorOption = {
   key: string
@@ -110,6 +110,84 @@ export async function queryClosedPacketLossWaybills(input: {
   }
 
   return { ok: true, waybillNos: [...new Set(result.values)] }
+}
+
+/** 异常完结清单导出列（表头 → 字段名），抓包自「Abnormal List」导出的列定义 */
+export const CLOSE_EXPORT_COLUMN_MAP: Record<string, string> = {
+  完结时间: 'closeTime',
+  运单号: 'waybillNo',
+  异常完结原因: 'exceptionCloseReasonDesc',
+  异常完结备注: 'exceptionRemark',
+  商家编码: 'clientCode',
+  派件网点名称: 'deliveryStationName',
+  最新问题件时间: 'lastProblemTime',
+  最新问题件原因: 'lastProblemReasonDesc',
+  最新问题件备注: 'lastProblemRemark',
+  最新扫描网点名称: 'lastScanStationName',
+  最新扫描类型: 'lastScanTypeDesc',
+  最新扫描时间: 'lastScanTime',
+  操作人名称: 'operatorName',
+  操作人所属网点名称: 'operatorStationName',
+  区域中心: 'consigneeCountry',
+  总金额: 'totalAmount',
+  扣款明细: 'deductionListStr',
+  审核人: 'auditUserName',
+  审核结果: 'auditResult',
+  审核时间: 'auditTime',
+  是否暴力: 'violenceDesc',
+  供应商: 'vendorName',
+  责任网点: 'responsibleOcName',
+  上传申报价值: 'customerDeclaredValueStr',
+  币种: 'customerDeclaredCurrency',
+  申诉: 'blExplainDesc',
+  异常完结前最新扫描类型: 'preLastScanType',
+  异常完结前最新扫描网点: 'preLastScanOcName',
+  异常完结前最新扫描时间: 'preLastScanTime',
+}
+
+/** 导出接口的 titles 参数（列定义 XML），由上面的映射生成，避免两份清单对不齐 */
+export function buildCloseExportTitlesXml(): string {
+  const titles = Object.entries(CLOSE_EXPORT_COLUMN_MAP)
+    .map(([name, title]) => `<exlTitle name="${name}" title="${title}" colspan="1" rowspan="1" group="false"></exlTitle>`)
+    .join('')
+  return (
+    '<?xml version="1.0" encoding="utf-8"?><exl-title-list xmlns="http://schema.imile.com/exl-title-list" ' +
+    'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ' +
+    'xsi:schemaLocation="http://schema.imile.com/exl-title-list http://schema.imile.com/exl-title-list/exl-title-list.xsd">' +
+    `<exlTitles>${titles}</exlTitles></exl-title-list>`
+  )
+}
+
+/**
+ * 同上一个查询，但返回整行明细。站点过滤走请求头 hubcode——调用方用 runWithImileHubcode 指定站点，
+ * 不指定会静默落到默认站点。
+ */
+export async function queryClosedPacketLossRows(
+  input: { imileToken: string; start: string; end: string; exceptionCloseReason: string },
+  pollOptions?: ExportJobPollOptions,
+): Promise<{ ok: true; rows: Record<string, string>[] } | ClosureApiError> {
+  const result = await fetchImileExportRows(
+    normalizeImileToken(input.imileToken),
+    { envPrefix: 'IMILE_CLOSURE_EXPORT', defaults: IMILE_DS_ABNORMAL_EXPORT_PORTAL },
+    {
+      jobType: 1,
+      bizType: CLOSE_EXPORT_BIZ_TYPE,
+      jobName: CLOSE_EXPORT_JOB_NAME,
+      queryContent: buildCloseExportQueryContent(input),
+      moduleId: CLOSE_EXPORT_MODULE_ID,
+      titles: buildCloseExportTitlesXml(),
+    },
+    CLOSE_EXPORT_COLUMN_MAP,
+    pollOptions,
+  )
+  if (!result.ok) {
+    return { ok: false, status: result.status, message: `异常闭环搜索${result.message}`, rawText: result.rawText }
+  }
+  // 表头对不上时每行会是空对象——要报错，不能当成"查到了但没有运单号"
+  if (result.rows.length && !result.rows.some((row) => row.waybillNo)) {
+    return { ok: false, status: 502, message: '异常闭环导出文件缺少「运单号」列' }
+  }
+  return { ok: true, rows: result.rows }
 }
 
 function readVendorRows(payload: unknown): unknown[] {

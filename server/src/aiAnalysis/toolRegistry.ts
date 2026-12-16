@@ -1,6 +1,7 @@
 import { centerWaybillQueryCapability } from './centerWaybillQueryTool'
 import { inboundScanQueryCapability } from './inboundScanQueryTool'
 import { longTailCapability } from './longTailTool'
+import { packageLossQueryCapability } from './packageLossQueryTool'
 import { stagnantWaybillCapability } from './stagnantWaybillTool'
 import { stationQueryCapability } from './stationQueryTool'
 import { supplierConfigCapability } from './supplierConfigTool'
@@ -31,6 +32,7 @@ registerCapabilityProvider({
     supplierConfigCapability,
     stagnantWaybillCapability,
     longTailCapability,
+    packageLossQueryCapability,
     stationQueryCapability,
   ],
 })

@@ -70,3 +70,9 @@ test('compareMetricResult：rate 容差内的浮点差异不算错', () => {
   const result = compareMetricResult(expected, { met: 2, unmet: 1, unknown: 1, total: 3, rate: 0.6666666, perRow: { A: 'Y', B: 'Y', C: 'N', D: '' } })
   assert.deepEqual(result, { pass: true })
 })
+
+test('没有逐单判定的口径：逐个字段比数字', () => {
+  const expected = { lost: 3, inbound: 20, rate: 0.15 }
+  assert.equal(compareMetricResult(expected, { lost: 3, inbound: 20, rate: 0.15 }).pass, true)
+  assert.equal(compareMetricResult(expected, { lost: 3, inbound: 21, rate: 0.142857 }).pass, false)
+})

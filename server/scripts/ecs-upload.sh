@@ -112,7 +112,7 @@ run_ssh() {
       echo "或改用 SSH 密钥: 在 .env.ecs-upload 设置 ECS_SSH_KEY" >&2
       exit 1
     fi
-    sshpass -p "$ECS_PASSWORD" ssh "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
+    sshpass -p "$ECS_PASSWORD" ssh -o PubkeyAuthentication=no "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
   else
     ssh "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
   fi
@@ -135,7 +135,7 @@ run_scp() {
   if [[ -n "${ECS_SSH_KEY:-}" ]]; then
     scp "${SCP_BASE_OPTS[@]}" -i "$ECS_SSH_KEY" "$src" "${ECS_USER}@${ECS_HOST}:${dest}"
   elif [[ -n "${ECS_PASSWORD:-}" ]]; then
-    sshpass -p "$ECS_PASSWORD" scp "${SCP_BASE_OPTS[@]}" "$src" "${ECS_USER}@${ECS_HOST}:${dest}"
+    sshpass -p "$ECS_PASSWORD" scp -o PubkeyAuthentication=no "${SCP_BASE_OPTS[@]}" "$src" "${ECS_USER}@${ECS_HOST}:${dest}"
   else
     scp "${SCP_BASE_OPTS[@]}" "$src" "${ECS_USER}@${ECS_HOST}:${dest}"
   fi

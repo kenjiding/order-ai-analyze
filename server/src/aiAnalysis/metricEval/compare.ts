@@ -1,4 +1,4 @@
-import type { MetricExpectation } from './types'
+import type { MetricExpectation, ScalarExpectation } from './types'
 
 /**
  * 纯函数：把 AI 返回的任意结构跟黄金标准比对。
@@ -30,9 +30,18 @@ function normalizeVerdict(value: unknown): 'Y' | 'N' | '' | undefined {
 
 export type CompareResult = { pass: true } | { pass: false; detail: string }
 
-export function compareMetricResult(expected: MetricExpectation, actual: unknown): CompareResult {
+export function compareMetricResult(expected: MetricExpectation | ScalarExpectation, actual: unknown): CompareResult {
   const got = asRecord(actual)
   if (!got) return { pass: false, detail: `返回值不是对象：${JSON.stringify(actual)?.slice(0, 200)}` }
+
+  if (!expected.perRow) {
+    const diffs = Object.entries(expected as ScalarExpectation).filter(([key, value]) => {
+      const actualValue = asNumber(got[key])
+      return actualValue === undefined || Math.abs(actualValue - value) > (key === 'rate' ? 0.000001 : 0)
+    })
+    if (!diffs.length) return { pass: true }
+    return { pass: false, detail: `数字不符：${diffs.map(([key, value]) => `${key} 期望 ${value} 实际 ${got[key]}`).join('；')}` }
+  }
 
   // 逐单先比：它决定了判定逻辑对不对，聚合只是它的派生结果
   const gotPerRow = asRecord(got.perRow)

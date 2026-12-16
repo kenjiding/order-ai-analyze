@@ -34,19 +34,22 @@ export async function runMetricEval(): Promise<MetricEvalRunResult[]> {
   const results: MetricEvalRunResult[] = []
 
   const targets = listMetricEvalTargets()
-  for (const fixture of loadFixtures()) {
+  const fixtures = loadFixtures()
+  for (const target of targets) {
+    if (!fixtures.some((f) => f.expected[target.term])) {
+      results.push({
+        fixtureId: '-',
+        term: target.term,
+        attempt: 0,
+        pass: false,
+        detail: '没有任何 fixture 带这条口径的黄金标准——新增口径必须同时补 fixture',
+      })
+    }
+  }
+  for (const fixture of fixtures) {
     for (const target of targets) {
       const expected = fixture.expected[target.term]
-      if (!expected) {
-        results.push({
-          fixtureId: fixture.id,
-          term: target.term,
-          attempt: 0,
-          pass: false,
-          detail: `fixture ${fixture.id} 里没有这条口径的黄金标准——新增口径必须同时补 fixture`,
-        })
-        continue
-      }
+      if (!expected) continue
       // 同一条口径连跑多遍：单次对不代表稳定，生成的代码每次可能不一样
       for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
         // 口径走 metrics 参数（跟线上 analyze_dataset 带 metricTerms 时同一条路），question 只放问法。
@@ -54,7 +57,7 @@ export async function runMetricEval(): Promise<MetricEvalRunResult[]> {
         // 线上就是这条路；有函数的口径，口径原文写得够不够清楚也值得盯着，函数的正确性由单测盯）
         const generated = await runCodeGenReducer(
           target.question,
-          { d1: { rows: fixture.rows, fieldDescriptions: fixture.fieldDescriptions } },
+          fixture.datasets ?? { d1: { rows: fixture.rows ?? [], fieldDescriptions: fixture.fieldDescriptions } },
           undefined,
           [{ term: target.term, definition: target.definition }],
         )

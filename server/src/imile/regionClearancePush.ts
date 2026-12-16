@@ -33,6 +33,9 @@ const DEFAULT_OUTBOUND_STOCK_URL = 'https://ds.imile.com/saastms/v1/report/stock
 
 const PAGE_SIZE = 1000
 const PAGE_DELAY_MS = 300
+// 仓内库存接口在数据量大的大区单页常超过默认 30s，且任意一页失败会让整次推送从头重来
+const PENDING_DELIVERY_TIMEOUT_MS = 90_000
+const PENDING_DELIVERY_RETRIES = 2
 
 export type RegionOption = { value: string; label: string }
 
@@ -178,7 +181,14 @@ export async function fetchPendingDeliveryInventory(
       showCount,
       waybillNoList: [] as string[],
     }),
-    requestPage: (body) => requestImileApi({ url, method: 'POST', headers, body, label: '仓内库存' }),
+    requestPage: async (body) => {
+      const request = () =>
+        requestImileApi({ url, method: 'POST', headers, body, label: '仓内库存', timeoutMs: PENDING_DELIVERY_TIMEOUT_MS })
+      let res = await request()
+      // 超时/断网只重拉当前页；业务失败（token、权限等）重试无意义，直接返回
+      for (let i = 0; i < PENDING_DELIVERY_RETRIES && !res.ok && res.networkError; i += 1) res = await request()
+      return res
+    },
   })
   if (!result.ok) return { ok: false, status: result.status, message: result.message }
   return { ok: true, data: result.records }

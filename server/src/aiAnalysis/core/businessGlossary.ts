@@ -423,6 +423,34 @@ export const BUSINESS_GLOSSARY: BusinessGlossaryTerm[] = [
     status: 'ready',
   },
   {
+    term: '丢包',
+    description:
+      '已完结定责的丢包运单（也叫"丢失"），分"库内丢包/库内丢失"和"库外丢包/库外丢失"两种，按完结时间查，用 packageLossQuery 能力。' +
+      '不含还没完结的疑似丢失件，也不是长尾单/滞留件。',
+    relatedCapabilityIds: ['packageLossQuery'],
+    status: 'ready',
+  },
+  {
+    term: '丢包率',
+    description:
+      '某站点某时间范围内的丢包运单数除以同一站点同一时间范围的入站运单数。分子用 packageLossQuery 取，分母用 inboundScanQuery 取' +
+      '（范围超过 7 天按周分段查），两者一起交给 analyze_dataset。',
+    definition: {
+      rule:
+        '丢包率 = 丢包运单数 / 入站运单数。丢包运单数来自丢包明细数据集（有 closeTime/lossType 字段的那份），按 waybillNo 去重；' +
+        '入站运单数来自入站扫描数据集（有 scanDate 字段的那些，分段查的几份要先拼起来），按 waybillNo 去重。' +
+        '不要求丢包的运单出现在入站数据里，两边各数各的。问库内/库外时按 lossType 筛分子，分母不变；没指明时算合计。' +
+        '没有丢包数据集、且取数结果明确说没有丢包记录时，分子是 0',
+      fields: ['waybillNo（两份数据都按它去重计数）', 'lossType（库内丢失/库外丢失）', 'closeTime（完结时间）', 'scanDate（入站时间）'],
+      denominator: '同一站点、同一时间范围内的入站运单数（按 waybillNo 去重）',
+      unknown: '入站数据没取到或入站运单数为 0 时，丢包率无法计算，返回 null 并说明原因，不能当成 0',
+      dateAnchorField: '丢包数据用 closeTime，入站数据用 scanDate',
+      outputShape: '返回格式必须是 { lost: 丢包运单数, inbound: 入站运单数, rate: lost/inbound 保留6位小数 }',
+    },
+    relatedCapabilityIds: ['packageLossQuery', 'inboundScanQuery'],
+    status: 'ready',
+  },
+  {
     term: 'shein包裹',
     description:
       'clientCode 命中项目唯一的 Shein 专属 clientCode 名单（shared/clientCode/platformClientCodes.ts）。' +

@@ -104,7 +104,7 @@ run_ssh() {
       echo "安装: brew install hudochenkov/sshpass/sshpass" >&2
       exit 1
     fi
-    sshpass -p "$ECS_PASSWORD" ssh "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
+    sshpass -p "$ECS_PASSWORD" ssh -o PubkeyAuthentication=no "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
   else
     ssh "${SSH_BASE_OPTS[@]}" "${ECS_USER}@${ECS_HOST}" "$@"
   fi

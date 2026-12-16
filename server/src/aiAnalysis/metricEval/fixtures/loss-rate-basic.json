@@ -1,0 +1,131 @@
+{
+  "id": "loss-rate-basic",
+  "capturedAt": "2026-12-12",
+  "note": "覆盖：入站重复扫描要去重（21 行 = 20 单）；丢包里有一单不在本期入站数据里（OLD01，上期入站），仍计入分子。合计 3/20。",
+  "fieldDescriptions": {},
+  "datasets": {
+    "d1": {
+      "fieldDescriptions": {
+        "waybillNo": "运单号",
+        "closeTime": "完结时间",
+        "lossType": "丢包类型"
+      },
+      "rows": [
+        {
+          "waybillNo": "LB003",
+          "closeTime": "2025-01-09 10:00:00",
+          "lossType": "库内丢失"
+        },
+        {
+          "waybillNo": "LB007",
+          "closeTime": "2025-01-09 11:00:00",
+          "lossType": "库外丢失"
+        },
+        {
+          "waybillNo": "OLD01",
+          "closeTime": "2025-01-10 12:00:00",
+          "lossType": "库外丢失"
+        }
+      ]
+    },
+    "d2": {
+      "fieldDescriptions": {
+        "waybillNo": "运单号",
+        "scanDate": "入站时间（到件扫描时间）"
+      },
+      "rows": [
+        {
+          "waybillNo": "LB001",
+          "scanDate": "2025-01-07 08:00:00"
+        },
+        {
+          "waybillNo": "LB002",
+          "scanDate": "2025-01-08 08:00:00"
+        },
+        {
+          "waybillNo": "LB003",
+          "scanDate": "2025-01-09 08:00:00"
+        },
+        {
+          "waybillNo": "LB004",
+          "scanDate": "2025-01-10 08:00:00"
+        },
+        {
+          "waybillNo": "LB005",
+          "scanDate": "2025-01-06 08:00:00"
+        },
+        {
+          "waybillNo": "LB006",
+          "scanDate": "2025-01-07 08:00:00"
+        },
+        {
+          "waybillNo": "LB007",
+          "scanDate": "2025-01-08 08:00:00"
+        },
+        {
+          "waybillNo": "LB008",
+          "scanDate": "2025-01-09 08:00:00"
+        },
+        {
+          "waybillNo": "LB009",
+          "scanDate": "2025-01-10 08:00:00"
+        },
+        {
+          "waybillNo": "LB010",
+          "scanDate": "2025-01-06 08:00:00"
+        },
+        {
+          "waybillNo": "LB011",
+          "scanDate": "2025-01-07 08:00:00"
+        },
+        {
+          "waybillNo": "LB012",
+          "scanDate": "2025-01-08 08:00:00"
+        },
+        {
+          "waybillNo": "LB013",
+          "scanDate": "2025-01-09 08:00:00"
+        },
+        {
+          "waybillNo": "LB014",
+          "scanDate": "2025-01-10 08:00:00"
+        },
+        {
+          "waybillNo": "LB015",
+          "scanDate": "2025-01-06 08:00:00"
+        },
+        {
+          "waybillNo": "LB016",
+          "scanDate": "2025-01-07 08:00:00"
+        },
+        {
+          "waybillNo": "LB017",
+          "scanDate": "2025-01-08 08:00:00"
+        },
+        {
+          "waybillNo": "LB018",
+          "scanDate": "2025-01-09 08:00:00"
+        },
+        {
+          "waybillNo": "LB019",
+          "scanDate": "2025-01-10 08:00:00"
+        },
+        {
+          "waybillNo": "LB020",
+          "scanDate": "2025-01-06 08:00:00"
+        },
+        {
+          "waybillNo": "LB001",
+          "scanDate": "2025-01-10 09:00:00"
+        }
+      ]
+    }
+  },
+  "expected": {
+    "丢包率": {
+      "lost": 3,
+      "inbound": 20,
+      "rate": 0.15
+    }
+  }
+}

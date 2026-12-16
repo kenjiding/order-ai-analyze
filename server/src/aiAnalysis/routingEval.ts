@@ -93,6 +93,18 @@ export const ROUTING_CASES: RoutingCase[] = [
     intent: '本地件数量靠 clientCodeBrand 就能答，入站扫描数据自己够用，不需要运单详情——这是本次新增这个能力要解决的典型场景',
   },
   {
+    question: 'ADL 站点上个月库外丢包有哪些？',
+    expectOneOf: ['stationQuery', 'packageLossQuery'],
+    mustNotCall: ['report_unsupported', 'longTailOrders', 'stagnantWaybill', 'centerWaybillQuery'],
+    intent: '已完结定责的丢包走 packageLossQuery，不能串到长尾/滞留这类在仓库存能力',
+  },
+  {
+    question: 'ADL 站点上周的丢包率是多少？',
+    expectOneOf: ['stationQuery', 'packageLossQuery', 'inboundScanQuery'],
+    mustNotCall: ['report_unsupported'],
+    intent: '丢包率是登记口径：分子丢包查询、分母入站扫描，不能因为没有"丢包率能力"就判不支持',
+  },
+  {
     question: '有哪些供应商还没配置推送？',
     expectOneOf: ['supplierConfig'],
     intent: '供应商配置信息走 supplierConfig，不是运单明细',
