@@ -233,7 +233,7 @@ export const IMILE_DELIVERED_QUERY_PORTAL: ImilePortalDefaults = {
  * oc.imile.com 仓内库存（pending/delivery/query，页面是「仓内监控/待派件任务」）门户默认配置。
  * 抓包实测确认（见 server/src/imile/regionClearancePush.ts 顶部注释）：hubcode 过滤要生效，
  * resource-code/sys-portal/path 必须是这个页面真正的值，不能沿用别的 saastms 接口的占位配置；
- * front-sec 也要带 userCode（见 injectUserCode），否则返回的是未按账号权限过滤的全量数据。
+ * 现在走 ipep 导出（ipepExportJob），front-sec 的 userCode 由导出封装填充。
  */
 export const IMILE_OC_PENDING_DELIVERY_PORTAL: ImilePortalDefaults = {
   resourceCode: 'TaskToBeDelivery',

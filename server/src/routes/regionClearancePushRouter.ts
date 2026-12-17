@@ -280,6 +280,7 @@ regionClearancePushRouter.post('/schedules/:id/push-now', async (req: Authentica
     res.status(401).json({ ok: false, error: '未登录' })
     return
   }
+  let heartbeat: NodeJS.Timeout | undefined
   try {
     const db = getDb()
     const schedule = await loadOwnScheduleRow(db, userId, String(req.params.id ?? '').trim())
@@ -301,6 +302,14 @@ regionClearancePushRouter.post('/schedules/:id/push-now', async (req: Authentica
     const tz = resolveRegionTz(req.authUser?.regionCode)
     const { dateStr: todayDateStr, prevDateStr: yesterdayDateStr, timeHHmm } = getRegionNow(tz)
 
+    // 拉数要好几分钟，浏览器约 5 分钟收不到响应就断开（页面报「无法访问后端」）。
+    // 先发响应头，处理期间定时写空格保活；JSON 允许前导空白，前端照常解析。成败只看 body 里的 ok
+    res.type('json')
+    // nginx 默认会缓冲响应，空格攒在 nginx 里到不了浏览器；这个头让它边收边发
+    res.setHeader('X-Accel-Buffering', 'no')
+    res.flushHeaders()
+    heartbeat = setInterval(() => res.write(' '), 30_000)
+
     const result = await executeRegionClearancePush({
       token,
       schedule,
@@ -312,12 +321,14 @@ regionClearancePushRouter.post('/schedules/:id/push-now', async (req: Authentica
       // 立即推送只读快照做对比展示，不覆盖，避免手动测试把「推送间趋势」基准带偏
       updateSnapshot: false,
     })
-    if (!result.ok) {
-      res.status(502).json({ ok: false, error: result.error })
-      return
-    }
-    res.json({ ok: true, data: null })
-  } catch {
-    res.status(500).json({ ok: false, error: '立即推送失败' })
+    if (!result.ok) console.error(`[region-clearance-push/push-now schedule=${schedule.id}] 推送失败: ${result.error}`)
+    res.end(JSON.stringify(result.ok ? { ok: true, data: null } : { ok: false, error: result.error }))
+  } catch (err) {
+    console.error('[region-clearance-push/push-now] 异常:', err)
+    const body = { ok: false, error: '立即推送失败' }
+    if (res.headersSent) res.end(JSON.stringify(body))
+    else res.status(500).json(body)
+  } finally {
+    clearInterval(heartbeat)
   }
 })

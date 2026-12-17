@@ -189,6 +189,7 @@ export async function imileRequestJson(options: {
   timeoutMs?: number
 }): Promise<ImileRequestJsonResult> {
   let response: Response
+  let text: string
   try {
     response = await fetch(options.url, {
       method: options.method,
@@ -196,6 +197,8 @@ export async function imileRequestJson(options: {
       body: options.body,
       signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_IMILE_REQUEST_TIMEOUT_MS),
     })
+    // 超时信号也会打断 body 读取，必须一起包住，否则直接抛给调用方
+    text = await response.text()
   } catch (e) {
     const timedOut = e instanceof Error && e.name === 'TimeoutError'
     return {
@@ -206,7 +209,6 @@ export async function imileRequestJson(options: {
     }
   }
 
-  const text = await response.text()
   try {
     const json = text ? JSON.parse(text) : {}
     return { readOk: true, httpOk: response.ok, status: response.status, json, text }

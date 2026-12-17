@@ -91,22 +91,32 @@ export async function executeRegionClearancePush(params: {
   const stations = parseStationEntries(schedule.stationCodes)
   const stationCodes = stations.map((s) => s.code)
 
-  const [todayOfd, todayDelivered, yesterdayOfd, yesterdayDelivered, pending, outbound, priorityClientCodes] = await Promise.all([
-    fetchOfdReportByRegion({ token, regionCode, startTime: `${todayDateStr} 00:00:00`, endTime: `${todayDateStr} 23:59:59` }),
-    fetchDeliveredByRegion({ token, regionCode, startTime: `${todayDateStr} 00:00:00`, endTime: `${todayDateStr} 23:59:59` }),
-    fetchOfdReportByRegion({
-      token,
-      regionCode,
-      startTime: `${yesterdayDateStr} 00:00:00`,
-      endTime: `${yesterdayDateStr} 23:59:59`,
-    }),
-    fetchDeliveredByRegion({
-      token,
-      regionCode,
-      startTime: `${yesterdayDateStr} 00:00:00`,
-      endTime: `${yesterdayDateStr} 23:59:59`,
-    }),
-    fetchPendingDeliveryInventory({ token, regionCode }),
+  // 导出任务同账号同时只能跑一个，所以串行；任一失败立即停，免得后面几个挨个等超时、拖住其他大区的定时推送
+  const fetchReports = async () => {
+    const today = { token, regionCode, startTime: `${todayDateStr} 00:00:00`, endTime: `${todayDateStr} 23:59:59` }
+    const yesterday = { token, regionCode, startTime: `${yesterdayDateStr} 00:00:00`, endTime: `${yesterdayDateStr} 23:59:59` }
+    const pending = await fetchPendingDeliveryInventory({ token, regionCode })
+    if (!pending.ok) return { ok: false as const, error: `仓内库存查询失败: ${pending.message}` }
+    const todayOfd = await fetchOfdReportByRegion(today)
+    if (!todayOfd.ok) return { ok: false as const, error: `今日派件统计查询失败: ${todayOfd.message}` }
+    const todayDelivered = await fetchDeliveredByRegion(today)
+    if (!todayDelivered.ok) return { ok: false as const, error: `今日签收统计查询失败: ${todayDelivered.message}` }
+    const yesterdayOfd = await fetchOfdReportByRegion(yesterday)
+    if (!yesterdayOfd.ok) return { ok: false as const, error: `昨日派件统计查询失败: ${yesterdayOfd.message}` }
+    const yesterdayDelivered = await fetchDeliveredByRegion(yesterday)
+    if (!yesterdayDelivered.ok) return { ok: false as const, error: `昨日签收统计查询失败: ${yesterdayDelivered.message}` }
+    return {
+      ok: true as const,
+      pending: pending.data,
+      todayOfd: todayOfd.data,
+      todayDelivered: todayDelivered.data,
+      yesterdayOfd: yesterdayOfd.data,
+      yesterdayDelivered: yesterdayDelivered.data,
+    }
+  }
+
+  const [reports, outbound, priorityClientCodes] = await Promise.all([
+    fetchReports(),
     fetchOutboundStockInventory({ token, regionCode }),
     // 本地件判定是核心数据之外的附加维度；查询失败不该拖垮整次推送，降级为空集合（本地件全记 0）
     loadPriorityClientCodes().catch((err) => {
@@ -115,34 +125,23 @@ export async function executeRegionClearancePush(params: {
     }),
   ])
 
-  for (const [name, res] of [
-    ['今日派件统计', todayOfd],
-    ['今日签收统计', todayDelivered],
-    ['昨日派件统计', yesterdayOfd],
-    ['昨日签收统计', yesterdayDelivered],
-    ['仓内库存', pending],
-    ['仓外库存', outbound],
-  ] as const) {
-    if (!res.ok) return { ok: false, error: `${name}查询失败: ${res.message}` }
-  }
-  if (!todayOfd.ok || !todayDelivered.ok || !yesterdayOfd.ok || !yesterdayDelivered.ok || !pending.ok || !outbound.ok) {
-    return { ok: false, error: '数据查询失败' }
-  }
+  if (!reports.ok) return reports
+  if (!outbound.ok) return { ok: false, error: `仓外库存查询失败: ${outbound.message}` }
 
   const todayStat = aggregateDispatchDelivered({
-    ofdRows: todayOfd.data,
-    deliveredRows: todayDelivered.data,
+    ofdRows: reports.todayOfd,
+    deliveredRows: reports.todayDelivered,
     stationCodes,
     priorityClientCodes,
   })
   const yesterdayStat = aggregateDispatchDelivered({
-    ofdRows: yesterdayOfd.data,
-    deliveredRows: yesterdayDelivered.data,
+    ofdRows: reports.yesterdayOfd,
+    deliveredRows: reports.yesterdayDelivered,
     stationCodes,
     priorityClientCodes,
   })
   const inventoryStat = aggregateInventory({
-    pendingRows: pending.data,
+    pendingRows: reports.pending,
     outboundRows: outbound.data,
     stationCodes,
     todayDateStr,
