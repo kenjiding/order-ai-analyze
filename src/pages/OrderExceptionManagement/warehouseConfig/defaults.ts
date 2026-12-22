@@ -3,8 +3,8 @@ import type { WarehouseConfigDto } from './types'
 /** 须与 server/src/orderAnalyze/warehouseConfig.ts 的 DEFAULT_WAREHOUSE_CONFIG 保持同步 */
 export const DEFAULT_WAREHOUSE_CONFIG: WarehouseConfigDto = {
   global: {
-    defaultLossTimeoutDays: 15,
-    externalCarrierLossTimeoutDays: 15,
+    defaultLossTimeoutDays: 7,
+    externalCarrierLossTimeoutDays: 7,
     merchantReturnTimeoutDays: 3,
     commonSystemOperators: ['System', 'cornerstone'],
     commonNonRealOperators: ['ADL-DC-Unload', 'Kuangyi Gao', 'Leeki', 'sorter', 'ADL OP1'],

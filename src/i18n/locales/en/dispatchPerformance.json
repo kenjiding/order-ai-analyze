@@ -387,7 +387,7 @@
     "supplierSectionTitle": "Suppliers to push",
     "supplierSectionDesc": "Only suppliers with volume in this range are listed; those without a Webhook/Feishu group are greyed out until configured",
     "supplierSectionDescMerged": "Selected suppliers are ranked together and receive the merged ranking image; unselected suppliers are not ranked",
-    "noTargetTooltip": "This supplier has no push target (Webhook or Feishu chat_id) configured",
+    "noTargetTooltip": "This station's config does not include a push config for this supplier (or the selected one is not visible to your account). Tick the one with the same vendor code in the station config and save",
     "rankValue": "Rank {{rank}}",
     "scoreUnit": "pts",
     "confirmButton": "Confirm push",

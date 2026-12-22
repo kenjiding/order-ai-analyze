@@ -626,10 +626,10 @@ test('商家退返方向后最新盘点重置仓内起算', () => {
 })
 
 test('退返方向后装箱集包转运是起始仓库内操作，责任仍留在起始仓未超时不判丢失', () => {
-  const packageTime = daysAgo(8, '14:32:31')
+  const packageTime = daysAgo(5, '14:32:31')
   const facts = deriveTrackFacts([
     track(daysAgo(20), '【ADL DS】已盘点，库位编号[01]。操作员【ADL-前台】', '', '派送'),
-    track(daysAgo(9, '08:01:04'), '【】包裹确认派送结束, 将按照商家反馈意见[退返商家]进行处理。', '', '退件处理'),
+    track(daysAgo(6, '08:01:04'), '【】包裹确认派送结束, 将按照商家反馈意见[退返商家]进行处理。', '', '退件处理'),
     track(packageTime, '【ADL DS】已装箱，集包号[2605192882801]，目的地【TEMU-EI_LM_AUS】。操作员【ADL-前台】', '', '退件处理'),
   ])
   const guarded = applyFactGuardrails(

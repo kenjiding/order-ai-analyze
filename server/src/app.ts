@@ -1,5 +1,6 @@
 import cookieParser from 'cookie-parser'
 import cors from 'cors'
+import { keepErrorBodyThroughCloudflare } from './keepErrorBodyThroughCloudflare'
 import express from 'express'
 import { requireAuth } from './auth/middleware'
 import { pingDatabase } from './db'
@@ -61,6 +62,8 @@ function getCorsOrigin(): string | string[] | boolean {
   }
   return true
 }
+
+keepErrorBodyThroughCloudflare(app)
 
 /** 飞书推送图等为 data URL / Base64，单请求易超过默认 100kb；须覆盖大图场景（与 push-image 校验上限一致） */
 app.use(
