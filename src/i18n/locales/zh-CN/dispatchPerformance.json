@@ -80,6 +80,7 @@
     "before11HubExitRate": "11点前出仓率",
     "signRate24h": "24小时派签率",
     "settling": "结算中",
+    "skippedDates": "以下到件日派签未结算，未计入本页汇总：{{dates}}",
     "settleOverdue": "结算超时（补跑窗口已过，不会自动完成，请联系管理员核实定时任务）",
     "signPendingHint": "需等 24 小时窗口到期，次日定时任务补上",
     "exitMetSignUnmet": "准时出仓但派签超时",
@@ -90,7 +91,9 @@
     "whitelistModeExclude": "剔除白名单",
     "whitelistModeInclude": "全量",
     "exportButton": "导出底表",
-    "exportEmpty": "该区间没有可导出的数据"
+    "exportEmpty": "该区间没有可导出的数据",
+    "lossTotal": "丢失量",
+    "lossHint": "库内 {{in}} · 库外 {{out}}（按完结日）"
   },
   "ranking": {
     "title": "供应商综合排名",
@@ -199,7 +202,12 @@
     "unpricedTag": "{{count}} 单未计价",
     "unpricedTooltip": "有 {{count}} 单已签收，但收件地址的 postcode + suburb 在「区域包裹价格配置」里查不到价格，这部分金额没有计入。",
     "profitPartialTag": "截至已结算日",
-    "profitPartialTooltip": "所选区间里有到件日的派签还没结算，这些天的金额尚未产生。此处金额是截至最近一个已结算到件日的累计值，不是整个区间的总额。"
+    "profitPartialTooltip": "所选区间里有到件日的派签还没结算，这些天的金额尚未产生。此处金额是截至最近一个已结算到件日的累计值，不是整个区间的总额。",
+    "lossIn": "库内丢失",
+    "lossOut": "库外丢失",
+    "unattributed": "未归属",
+    "loss": "丢失量",
+    "lossValue": "库内 {{in}}、库外 {{out}}"
   },
   "profitStability": {
     "title": "利润稳定性",
@@ -346,8 +354,12 @@
       "neverSigned": "窗口截止时点未签收",
       "lateSigned": "超时签收",
       "problem": "问题件",
-      "before11Unmet": "未在11点前出仓"
-    }
+      "before11Unmet": "未在11点前出仓",
+      "lossIn": "库内丢失",
+      "lossOut": "库外丢失"
+    },
+    "colLossIn": "库内丢失",
+    "colLossOut": "库外丢失"
   },
   "toast": {
     "loadError": "加载失败",

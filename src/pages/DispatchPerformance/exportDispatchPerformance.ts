@@ -57,6 +57,8 @@ function metricCells(m: DispatchMetrics, t: T): ExportRow {
     [t('export.colPriorityBefore11Met')]: m.priorityBefore11Met,
     [t('export.colPriorityNextDaySignMet')]: m.priorityNextDaySignMet,
     [t('export.colPriorityNextDaySignRate')]: m.priorityNextDaySignRate ?? '',
+    [t('export.colLossIn')]: m.lossInWaybillNos.length,
+    [t('export.colLossOut')]: m.lossOutWaybillNos.length,
     [t('export.colProblemCount')]: m.problemCount,
     [t('export.colNeverSignedCount')]: m.neverSignedCount,
     [t('export.colLateSignedCount')]: m.lateSignedCount,
@@ -146,6 +148,8 @@ export function toProblemWaybillRows(
             nos: driver.before11UnmetWaybillNos,
             expected: driver.total - driver.before11Met,
           },
+          { kind: 'lossIn', nos: driver.lossInWaybillNos, expected: driver.lossInWaybillNos.length },
+          { kind: 'lossOut', nos: driver.lossOutWaybillNos, expected: driver.lossOutWaybillNos.length },
         ]
         for (const { kind, nos, expected } of groups) {
           const listComplete =

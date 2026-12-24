@@ -23,6 +23,7 @@ import {
   settleOneArrivalDate,
   withSettleLock,
 } from '../../dispatch24hStats/dailyStatsJob'
+import { settleStationLosses } from '../../dispatch24hStats/lossStats'
 import { listSettledArrivalDates } from '../../dispatch24hStats/repository'
 import {
   resolveDispatchDueArrivalDates,
@@ -203,6 +204,14 @@ export const dispatchPerformanceSettleHandler: JobHandler = {
         })
       }
       await bump(`派签已结算 ${arrivalDate}`)
+    }
+
+    // 昨天的丢失单强制重拉：当天晚些时候新完结的单靠这里补进来
+    try {
+      await withSettleLock(() => settleStationLosses(token, target, Date.now(), { refreshYesterday: true }))
+    } catch (err) {
+      // 上面两趟已经落库，报错要说清楚失败的只是丢失量
+      throw new Error(`出仓/派签已处理完成，丢失量拉取失败：${err instanceof Error ? err.message : err}`, { cause: err })
     }
 
     if (totalSteps === 0) {

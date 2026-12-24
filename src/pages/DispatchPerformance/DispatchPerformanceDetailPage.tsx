@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Alert, Button, DatePicker, Popconfirm, Segmented, Select, Tooltip } from 'antd'
 import { AlertTriangle, ArrowLeft, Download, RefreshCw, Send, Zap } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -63,7 +63,7 @@ function SummaryTiles({
 }) {
   const { quadrant } = overall
   return (
-    <div className="grid grid-cols-2 divide-x divide-y divide-[var(--admin-line)] border-t border-[var(--admin-line)] lg:grid-cols-4 lg:divide-y-0">
+    <div className="grid grid-cols-2 divide-x divide-y divide-[var(--admin-line)] border-t border-[var(--admin-line)] lg:grid-cols-5 lg:divide-y-0">
       <SummaryTile
         label={t('detail.before11HubExitRate')}
         value={formatRate(overall.before11Rate)}
@@ -89,6 +89,15 @@ function SummaryTiles({
         value={overall.dispatchSettled ? String(quadrant.exitUnmetSignUnmet) : '—'}
         hint={t('detail.exitUnmetSignUnmetHint')}
         tone={overall.dispatchSettled && quadrant.exitUnmetSignUnmet > 0 ? 'warn' : 'default'}
+      />
+      <SummaryTile
+        label={t('detail.lossTotal')}
+        value={String(overall.lossInWaybillNos.length + overall.lossOutWaybillNos.length)}
+        hint={t('detail.lossHint', {
+          in: overall.lossInWaybillNos.length,
+          out: overall.lossOutWaybillNos.length,
+        })}
+        tone={overall.lossInWaybillNos.length + overall.lossOutWaybillNos.length > 0 ? 'warn' : 'default'}
       />
     </div>
   )
@@ -159,6 +168,22 @@ export default function DispatchPerformanceDetailPage() {
   })
 
   const config = v.result?.config
+  // 归不到供应商的丢失单是一个 supplierKey 为空的节点：表格和导出要看得见，
+  // 排名/推送/帕累托只看有到件的供应商
+  const result = useMemo(
+    () =>
+      v.result && {
+        ...v.result,
+        suppliers: v.result.suppliers.map((s) =>
+          s.supplierKey ? s : { ...s, supplierName: t('breakdown.unattributed', { ns: 'dispatchPerformance' }) },
+        ),
+      },
+    [v.result, t],
+  )
+  const arrivalSuppliers = useMemo(
+    () => (v.result?.suppliers ?? []).filter((s) => s.total > 0),
+    [v.result],
+  )
   const canPush = usePermission(PERMISSION_KEYS.btnDispatchPerformancePush)
 
   const [pushModalOpen, setPushModalOpen] = useState(false)
@@ -237,8 +262,8 @@ export default function DispatchPerformanceDetailPage() {
               icon={<Download className="h-4 w-4" />}
               disabled={!v.result}
               onClick={() =>
-                v.result &&
-                exportDispatchPerformanceToXlsx(v.result, v.whitelistMode, (key, opts) =>
+                result &&
+                exportDispatchPerformanceToXlsx(result, v.whitelistMode, (key, opts) =>
                   t(key, { ns: 'dispatchPerformance', ...opts }),
                 )
               }
@@ -307,6 +332,16 @@ export default function DispatchPerformanceDetailPage() {
       </div>
 
       {v.error ? <Alert type="error" showIcon message={v.error} /> : null}
+      {v.result?.skippedArrivalDates.length ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('detail.skippedDates', {
+            ns: 'dispatchPerformance',
+            dates: v.result.skippedArrivalDates.join(', '),
+          })}
+        />
+      ) : null}
       {profitTrend.error ? <Alert type="error" showIcon message={profitTrend.error} /> : null}
 
       {v.settleResult ? (
@@ -316,21 +351,21 @@ export default function DispatchPerformanceDetailPage() {
       {v.result ? (
         <>
           <SupplierRankingBoard
-            suppliers={v.result.suppliers}
+            suppliers={arrivalSuppliers}
             weights={rankingWeights}
             onWeightsChange={setRankingWeights}
             onResetWeights={() => setRankingWeights(DEFAULT_DISPATCH_RANKING_WEIGHTS)}
           />
           <div className="admin-panel p-4">
             <PerformanceBreakdownTable
-              suppliers={v.result.suppliers}
+              suppliers={result?.suppliers ?? []}
               loading={v.loading}
               dayCount={v.result.arrivalDates.length}
               onViewExceptions={openExceptionPanel}
             />
           </div>
           <UnmetParetoChart
-            suppliers={v.result.suppliers}
+            suppliers={arrivalSuppliers}
             settled={v.result.overall.dispatchSettled}
           />
           <ProfitStabilityPanel
@@ -399,8 +434,9 @@ export default function DispatchPerformanceDetailPage() {
           stationName={config.stationName}
           startDate={v.range[0].format('YYYY-MM-DD')}
           endDate={v.range[1].format('YYYY-MM-DD')}
-          suppliers={v.result?.suppliers ?? []}
+          suppliers={arrivalSuppliers}
           dayCount={v.result?.arrivalDates.length ?? 0}
+          skippedArrivalDates={v.result?.skippedArrivalDates ?? []}
           rankingWeights={rankingWeights}
         />
       ) : null}

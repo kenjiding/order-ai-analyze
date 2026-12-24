@@ -1,9 +1,10 @@
 import { useRef, type ChangeEvent } from 'react'
-import { Button, DatePicker, InputNumber, Tooltip } from 'antd'
+import { Button, Checkbox, DatePicker, Input, InputNumber, Tooltip } from 'antd'
 import type { Dayjs } from 'dayjs'
 import { FileSpreadsheet, Pause, Play, Search, Upload, Warehouse } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { PERMISSION_KEYS, usePermission } from '../../../hooks/usePermission'
+import { parseOrderNumbersUnique } from '../../../utils/orderNoInput'
 import { OrderExceptionAnalysisResults } from '../../OrderExceptionManagement/components/OrderExceptionAnalysisResults'
 import type { AnalysisRow, AnalyzeProgress } from '../../OrderExceptionManagement/analysisTypes'
 import type { PostFilterConfig } from '../../OrderExceptionManagement/postFilter/types'
@@ -20,6 +21,10 @@ type Props = {
   stationLabel: string
   dateRange: PackageLossDateRange
   onDateRangeChange: (next: PackageLossDateRange) => void
+  orderNoInput: string
+  onOrderNoInputChange: (value: string) => void
+  includeStagnant: boolean
+  onIncludeStagnantChange: (value: boolean) => void
   lossTimeoutDays: number
   onLossTimeoutDaysChange: (value: number) => void
   isQuerying: boolean
@@ -47,6 +52,10 @@ export function InHubPackageLossTab({
   stationLabel,
   dateRange,
   onDateRangeChange,
+  orderNoInput,
+  onOrderNoInputChange,
+  includeStagnant,
+  onIncludeStagnantChange,
   lossTimeoutDays,
   onLossTimeoutDaysChange,
   isQuerying,
@@ -73,14 +82,17 @@ export function InHubPackageLossTab({
   const canAnalyze = usePermission(PERMISSION_KEYS.btnPackageLossMonitorAnalyze)
   const busy = isQuerying || isAnalyzing
   const timeoutInvalid = !Number.isFinite(lossTimeoutDays) || lossTimeoutDays < 1
+  const manualCount = parseOrderNumbersUnique(orderNoInput).length
+  const noInput = !includeStagnant && manualCount === 0
   const dateRangeInvalid =
-    !dateRange[0]?.isValid() || !dateRange[1]?.isValid() || dateRange[1].isBefore(dateRange[0])
+    includeStagnant &&
+    (!dateRange[0]?.isValid() || !dateRange[1]?.isValid() || dateRange[1].isBefore(dateRange[0]))
   const exceedsRangeLimit =
-    !dateRangeInvalid && dateRange[1].diff(dateRange[0], 'day', true) > MAX_QUERY_RANGE_DAYS
+    includeStagnant && !dateRangeInvalid && dateRange[1].diff(dateRange[0], 'day', true) > MAX_QUERY_RANGE_DAYS
   // 分析进行中时主按钮改为暂停/继续开关，只有取号阶段才真正禁用
   const analyzeDisabled = isAnalyzing
     ? !canAnalyze
-    : busy || !canAnalyze || !stationCode || timeoutInvalid || dateRangeInvalid || exceedsRangeLimit
+    : busy || !canAnalyze || !stationCode || timeoutInvalid || noInput || dateRangeInvalid || exceedsRangeLimit
   const importDisabled = busy || !canAnalyze
   const analyzeTooltip = !canAnalyze
     ? t('noPermission')
@@ -88,6 +100,8 @@ export function InHubPackageLossTab({
       ? t('selectStation')
       : timeoutInvalid
         ? t('invalidIdleDays')
+        : noInput
+          ? t('toast.noInput')
         : dateRangeInvalid
           ? t('invalidTimeRange')
           : exceedsRangeLimit
@@ -129,6 +143,31 @@ export function InHubPackageLossTab({
           <div className="package-loss-query-row">
             <div className="package-loss-query-fields">
               <div className="package-loss-field">
+                <label className="package-loss-field-label" htmlFor="in-hub-order-nos">
+                  {t('orderNos')}
+                </label>
+                <Input.TextArea
+                  id="in-hub-order-nos"
+                  value={orderNoInput}
+                  onChange={(event) => onOrderNoInputChange(event.target.value)}
+                  placeholder={t('orderNosPlaceholder')}
+                  autoSize={{ minRows: 3, maxRows: 6 }}
+                  disabled={busy}
+                  className="w-72"
+                />
+                <div className="flex items-center justify-between gap-3">
+                  <span className="package-loss-field-hint">{t('orderNosCount', { count: manualCount })}</span>
+                  <Checkbox
+                    checked={includeStagnant}
+                    onChange={(event) => onIncludeStagnantChange(event.target.checked)}
+                    disabled={busy}
+                  >
+                    {t('includeStagnant')}
+                  </Checkbox>
+                </div>
+              </div>
+
+              <div className="package-loss-field">
                 <label className="package-loss-field-label" htmlFor="in-hub-date-range">
                   {t('timeRange')}
                 </label>
@@ -136,7 +175,7 @@ export function InHubPackageLossTab({
                   id="in-hub-date-range"
                   value={dateRange}
                   format={DATE_FORMAT}
-                  disabled={busy}
+                  disabled={busy || !includeStagnant}
                   allowClear={false}
                   disabledDate={disableDateOutOfOneMonth}
                   onChange={(values) => {
@@ -301,6 +340,7 @@ function InHubRunStatus({
   return (
     <div className="package-loss-status" aria-live="polite">
       <div className="package-loss-counts">
+        <StatusMetric label={t('manualInput')} value={String(queryMeta?.manualCount ?? 0)} />
         <StatusMetric label={t('cancelScan')} value={String(queryMeta?.byScanType['1504'] ?? 0)} />
         <StatusMetric label={t('notPickedUp')} value={String(queryMeta?.byScanType['400'] ?? 0)} />
         <StatusMetric label={t('exceptionClosed')} value={String(queryMeta?.exceptionClosedCount ?? 0)} />

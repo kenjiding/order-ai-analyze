@@ -42,9 +42,27 @@ function formatTrackTypeForAnalyzePrompt(raw: string): string {
   return TRACK_TYPE_ZH_BY_EN.get(tt.toLowerCase()) ?? tt
 }
 
+const SELF_REVOKED_RE = /【已撤[销消]】/
+/** 只认行首的平台动作文案（可带网点前缀），避免命中备注里手打的同样字眼 */
+const SIGN_REVOKE_RE = /^\s*(?:【[^】]*】)?\s*撤销签收/
+
+/**
+ * 给被撤销的签收事件打 revoked 标记（返回副本，不删事件：时间线与证据要保留）。
+ * 撤销依赖先后关系，单条事件判断不了，入参必须按时间升序。
+ * ① 事件自带「【已撤消】」标记；② 出现「撤销签收」后，此前的签收全部失效（之后重新签收仍有效）。
+ */
+function markRevokedEvents(sorted: TrackEvent[]): TrackEvent[] {
+  const lastSignRevokeIndex = sorted.findLastIndex((event) => SIGN_REVOKE_RE.test(event.content))
+  return sorted.map((event, index) =>
+    isDeliveryCompletionEvent(event) && (index < lastSignRevokeIndex || SELF_REVOKED_RE.test(event.content))
+      ? { ...event, revoked: true }
+      : event
+  )
+}
+
 export function summarizeTracks(tracks: TrackEvent[], maxEvents = 12): string {
   if (!tracks.length) return '（暂无轨迹节点）'
-  const sorted = [...tracks].sort((a, b) => a.time.localeCompare(b.time))
+  const sorted = markRevokedEvents([...tracks].sort((a, b) => a.time.localeCompare(b.time)))
   const tail = sorted.slice(-maxEvents)
   const lastTrack = sorted.at(-1) ?? null
   return tail
@@ -55,6 +73,7 @@ export function summarizeTracks(tracks: TrackEvent[], maxEvents = 12): string {
       const tx = (t.trackStageTx ?? '').trim()
       if (tx && lastTrack && t.time === lastTrack.time) parts.push(tx)
       parts.push(t.content)
+      if (t.revoked) parts.push('（已撤销，无效）')
       return parts.join(' | ')
     })
     .join('\n')
@@ -486,7 +505,7 @@ function isDeliveryCompletionEvent(t: TrackEvent): boolean {
   // 问题件登记按业务定义就是派送失败，永远不可能是正常完结。
   // 其 content 形如「登记问题件[原因]<派件员手打自由文本>, 操作员【…】」，自由文本不是平台状态字段，
   // 不加这道互斥保护，派件员备注里出现的任意状态词都会被当成事实（见 6081426514465）。
-  if (isProblemEvent(t)) return false
+  if (t.revoked || isProblemEvent(t)) return false
   const stage = (t.trackStageTx ?? '').trim()
   const content = (t.content ?? '').trim()
   const candidates = [stage, content].filter((text) => text.length > 0)
@@ -971,6 +990,11 @@ function findLastRealScan(events: TrackEvent[], profile: WarehouseProfile | null
   return null
 }
 
+/**
+ * 当前责任段没有真实扫描时，沿时间线向上游回溯同城仓责任段，寻找内部转发的入库依据。
+ * 不能只看紧邻一段：系统自动事件会让责任段在同城 DC/DS 间来回切换，真实扫描可能隔着纯系统段。
+ * 遇到非公司仓 / 非同城 / 时间不衔接即停；跨过的段里发生过出库也停，更早的扫描不能越过出库复用。
+ */
 function findInboundSameCityRealScan(
   segments: InternalSegment[],
   activeSegment: InternalSegment | null
@@ -984,19 +1008,30 @@ function findInboundSameCityRealScan(
     return null
   }
 
-  const upstream = segments[segments.indexOf(activeSegment) - 1]
-  if (
-    !upstream ||
-    upstream.owner !== 'company_warehouse' ||
-    upstream.cityId !== activeSegment.cityId ||
-    !upstream.warehouseProfile
-  ) {
-    return null
+  let downstream = activeSegment
+  for (let i = segments.indexOf(activeSegment) - 1; i >= 0; i -= 1) {
+    const upstream = segments[i]
+    if (
+      upstream.owner !== 'company_warehouse' ||
+      upstream.cityId !== activeSegment.cityId ||
+      !upstream.warehouseProfile ||
+      upstream.endTime !== downstream.startTime
+    ) {
+      return null
+    }
+
+    const scan = findLastRealScan(upstream.events, upstream.warehouseProfile)
+    if (scan) {
+      // 紧邻一段沿用原口径；隔段回溯到的扫描，其后出过库就不能复用
+      const isFartherUpstream = downstream !== activeSegment
+      const dispatchedAfterScan = upstream.events.slice(upstream.events.indexOf(scan) + 1).some(isDispatchOutEvent)
+      return isFartherUpstream && dispatchedAfterScan ? null : scan
+    }
+    if (upstream.events.some(isDispatchOutEvent)) return null
+    downstream = upstream
   }
 
-  if (upstream.endTime !== activeSegment.startTime) return null
-
-  return findLastRealScan(upstream.events, upstream.warehouseProfile)
+  return null
 }
 
 /** 阻断日志按其扫描网点画像判定库内/库外操作归属：派送员→库外、该仓真实扫描员→库内、其余→无效。 */
@@ -1180,7 +1215,7 @@ export function deriveTrackFacts(
     return Math.max(0, Math.floor((today.getTime() - d.getTime()) / 86400000))
   }
 
-  const sorted = [...tracks].sort((a, b) => a.time.localeCompare(b.time))
+  const sorted = markRevokedEvents([...tracks].sort((a, b) => a.time.localeCompare(b.time)))
   const latestIntercept = latestParseableInterceptLog(interceptLogs)
 
   if (!sorted.length) {

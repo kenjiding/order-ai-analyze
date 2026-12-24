@@ -26,7 +26,7 @@
     "test:vendor-scope": "tsx --test src/vendorAnalysis/supplierScope.test.ts src/vendorAnalysis/before11Aggregate.test.ts src/imile/before11Exit.test.ts",
     "test:order-volume": "tsx --test src/orderVolume/aggregate.test.ts src/orderVolume/repository.test.ts src/orderVolume/health.test.ts",
     "test:sorting-workday": "tsx --test src/imile/sortingWorkday.test.ts",
-    "test:dispatch-performance": "tsx --test src/dispatch24hStats/settledArrivalDates.test.ts src/dispatch24hStats/settleTime.test.ts src/dispatch24hStats/settleLock.test.ts src/dispatch24hStats/aggregateCells.test.ts src/dispatch24hStats/performanceTree.test.ts src/dispatch24hStats/profitTrendAggregate.test.ts src/vendorAnalysis/dispatch24hTerminal.test.ts src/vendorAnalysis/aggregate.test.ts",
+    "test:dispatch-performance": "tsx --test src/dispatch24hStats/settledArrivalDates.test.ts src/dispatch24hStats/settleTime.test.ts src/dispatch24hStats/settleLock.test.ts src/dispatch24hStats/aggregateCells.test.ts src/dispatch24hStats/performanceTree.test.ts src/dispatch24hStats/profitTrendAggregate.test.ts src/dispatch24hStats/lossStats.test.ts src/vendorAnalysis/dispatch24hTerminal.test.ts src/vendorAnalysis/aggregate.test.ts",
     "test:ai-analysis": "tsx --test src/aiAnalysis/*.test.ts src/aiAnalysis/core/*.test.ts src/aiAnalysis/metricEval/*.test.ts",
     "eval:ai-routing": "tsx --env-file=.env src/aiAnalysis/routingEval.ts",
     "eval:ai-metric": "tsx --env-file=.env src/aiAnalysis/metricEval/metricEvalCli.ts",

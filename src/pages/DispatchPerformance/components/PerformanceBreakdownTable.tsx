@@ -1,4 +1,4 @@
-import { Table, Tag, Tooltip, Empty } from 'antd'
+import { Table, Tag, Tooltip, Popover, Empty } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -241,6 +241,31 @@ function metricColumns<T extends DispatchMetrics>(
           )}
         </div>
       ),
+    },
+    {
+      title: <HeaderTitle text={t('breakdown.loss')} />,
+      key: 'loss',
+      width: 140,
+      align: 'right',
+      render: (_: unknown, row: T) => {
+        const { lossInWaybillNos: inNos, lossOutWaybillNos: outNos } = row
+        if (inNos.length + outNos.length === 0) return <span className="text-slate-300">—</span>
+        return (
+          <Popover
+            trigger="click"
+            content={
+              <div className="max-h-[320px] max-w-[420px] space-y-3 overflow-auto">
+                <WaybillList label={t('breakdown.lossIn')} nos={inNos} count={inNos.length} t={t} />
+                <WaybillList label={t('breakdown.lossOut')} nos={outNos} count={outNos.length} t={t} />
+              </div>
+            }
+          >
+            <span className="cursor-pointer whitespace-nowrap tabular-nums text-red-600 underline decoration-dotted">
+              {t('breakdown.lossValue', { in: inNos.length, out: outNos.length })}
+            </span>
+          </Popover>
+        )
+      },
     },
     {
       title: <HeaderTitle text={t('breakdown.problemWaybills')} />,

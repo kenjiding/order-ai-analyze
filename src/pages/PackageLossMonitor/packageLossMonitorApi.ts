@@ -28,6 +28,8 @@ export type InHubPackageLossWaybills = {
   total: number
   byScanType: Record<string, number>
   exceptionClosedCount?: number
+  /** 手动输入的单号数（前端合并时补上） */
+  manualCount?: number
 }
 
 export async function postInHubPackageLossWaybills(payload: {

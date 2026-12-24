@@ -45,6 +45,8 @@ export type TrackEvent = {
   trackType?: string
   /** 问题件轨迹文案里 viewPic 的 data-pic 文件 key 列表，用于前端点击查看证明图片 */
   proofFileKeys?: string[]
+  /** 该事件已被撤销（分析时按事件序列推导，见 orderAnalyze/trackFacts.ts markRevokedEvents），不再具备签收含义 */
+  revoked?: boolean
 }
 
 /** 与 iMile track/query 的 resultObject.baseInfo、skuInfo、consigneeInfo 对齐，供异常订单 Drawer 展示。 */

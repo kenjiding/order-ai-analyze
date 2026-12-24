@@ -345,6 +345,9 @@ async function loadLatestSnapshots(
     result.set(row.stationCode, {
       arrivalDate: row.arrivalDate,
       metrics: toMetrics({
+        // 列表页不展示丢失量
+        lossIn: new Set(),
+        lossOut: new Set(),
         total: row.total,
         before11Met: row.before11Met,
         exitMetSignMet: row.exitMetSignMet,

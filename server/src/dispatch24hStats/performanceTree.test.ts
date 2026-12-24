@@ -157,7 +157,7 @@ test('司机层：全量口径下白名单路由的司机照常出指标与运�
   assert.deepEqual(driver.neverSignedWaybillNos, ['W1', 'W2'])
 })
 
-test('次日指标：已结算按计数出率，混进未结算的一天则次日两个率为 null、当天出仓率照常', () => {
+test('次日指标：已结算按计数出率，混进未结算的一天则整天跳过', () => {
   const settled = cell({
     arrivalDate: '2024-06-24',
     total: 10,
@@ -175,10 +175,17 @@ test('次日指标：已结算按计数出率，混进未结算的一天则次�
     settled,
     cell({ arrivalDate: '2024-06-25', total: 10, sameDayExitMet: 6, priorityTotal: 3, dispatchSettled: false }),
   ])
-  assert.equal(mixed.overall.sameDayExitRate, 50)
-  assert.equal(mixed.overall.priorityTotal, 5)
-  assert.equal(mixed.overall.nextDaySignRate, null)
-  assert.equal(mixed.overall.priorityNextDaySignRate, null)
+  assert.deepEqual(mixed.skippedArrivalDates, ['2024-06-25'])
+  assert.equal(mixed.overall.total, 10)
+  assert.equal(mixed.overall.sameDayExitRate, 40)
+  assert.equal(mixed.overall.priorityTotal, 2)
+  assert.equal(mixed.overall.nextDaySignRate, 80)
+  assert.equal(mixed.overall.priorityNextDaySignRate, 50)
+
+  const none = buildDispatchPerformanceTree([cell({ total: 10, before11Met: 6, dispatchSettled: false })])
+  assert.deepEqual(none.skippedArrivalDates, [])
+  assert.equal(none.overall.before11Rate, 60, '一天都没结算时出仓数据照常可见')
+  assert.equal(none.overall.signRate, null)
 })
 
 test('优先件跟着口径走：剔除口径下不含白名单的优先件，全量口径下含', () => {
@@ -282,7 +289,7 @@ test('异常报备剔除：不传剔除字段的格子（现有单测/未命中�
   assert.equal(tree.overall.signRate, 100)
 })
 
-test('利润：区间混进未结算日时仍给出已结算部分的钱，不整段抹成 null', () => {
+test('区间混进未结算日时，率和钱都按已结算的天给出', () => {
   const tree = buildDispatchPerformanceTree([
     met({ arrivalDate: '2024-06-24', routeCode: 'R1', total: 10, vendorProfit: 2.5, courierProfit: 24.5 }),
     // 未结算日：金额本就是 0（出仓趟不算钱），累加不会污染已结算那天的数
@@ -290,11 +297,11 @@ test('利润：区间混进未结算日时仍给出已结算部分的钱，不�
   ])
 
   const [supplier] = tree.suppliers
-  assert.equal(supplier.dispatchSettled, false, '区间不完整这件事仍要如实报出来')
-  assert.equal(supplier.signRate, null, '率照旧给 null：比例混了未结算日就没意义')
+  assert.deepEqual(tree.skippedArrivalDates, ['2024-06-25'])
+  assert.equal(supplier.signRate, 100)
   assert.equal(supplier.vendorProfit, 2.5, '钱是可加的，已结算那天赚的必须看得见')
   assert.equal(supplier.courierProfit, 24.5)
-  assert.equal(supplier.before11Rate, 100, '出仓率不受影响，它出仓那趟就定死了')
+  assert.equal(supplier.before11Rate, 100, '跳过的那天不进出仓率')
 })
 
 // ── 「所属供应商」标注：对应 aggregateCells 的兜底计入场景 ──────────────────

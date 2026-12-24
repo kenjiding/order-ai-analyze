@@ -1273,6 +1273,57 @@ export const dispatchPerformanceSettledBatches = pgTable(
   ],
 )
 
+/**
+ * 丢失明细：按「完结日」固化，一单一行（同一单按归属命中多个供应商单位时一单位一行）。
+ * 与日度格子表分开存——格子表每趟结算整批删插，且丢失的日期口径是完结日而不是到件日。
+ * supplierKey 空串 = 归不到任何所勾供应商（仍计入站点合计）。
+ */
+export const dispatchPerformanceLossWaybills = pgTable(
+  'dispatch_performance_loss_waybills',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    closeDate: varchar('close_date', { length: 10 }).notNull(),
+    waybillNo: varchar('waybill_no', { length: 64 }).notNull(),
+    /** 'in' = 库内丢失，'out' = 库外丢失 */
+    lossType: varchar('loss_type', { length: 8 }).notNull(),
+    supplierKey: varchar('supplier_key', { length: 512 }).notNull().default(''),
+    supplierName: varchar('supplier_name', { length: 255 }).notNull().default(''),
+    vendorCode: varchar('vendor_code', { length: 64 }).notNull().default(''),
+    routeCode: varchar('route_code', { length: 128 }).notNull().default(''),
+    isWhitelist: boolean('is_whitelist').notNull().default(false),
+    /** 只有库外丢失记司机，库内丢失恒为空串 */
+    courierCode: varchar('courier_code', { length: 64 }).notNull().default(''),
+    courierName: varchar('courier_name', { length: 255 }).notNull().default(''),
+    deliveryStationName: varchar('delivery_station_name', { length: 255 }).notNull().default(''),
+    lastScanStationName: varchar('last_scan_station_name', { length: 255 }).notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('dispatch_performance_loss_waybills_unique').on(
+      table.stationCode,
+      table.closeDate,
+      table.lossType,
+      table.waybillNo,
+      table.supplierKey,
+    ),
+  ],
+)
+
+/** 丢失固化台账：当天 0 丢失也要记「跑过了」 */
+export const dispatchPerformanceLossSettled = pgTable(
+  'dispatch_performance_loss_settled',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    stationCode: varchar('station_code', { length: 64 }).notNull(),
+    closeDate: varchar('close_date', { length: 10 }).notNull(),
+    settledAt: timestamp('settled_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('dispatch_performance_loss_settled_unique').on(table.stationCode, table.closeDate),
+  ],
+)
+
 export type DispatchPerformanceDailyStat = typeof dispatchPerformanceDailyStats.$inferSelect
 export type NewDispatchPerformanceDailyStat = typeof dispatchPerformanceDailyStats.$inferInsert
 export type DispatchPerformanceSettledBatch = typeof dispatchPerformanceSettledBatches.$inferSelect

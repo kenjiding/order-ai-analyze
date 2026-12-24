@@ -78,6 +78,9 @@ export type DispatchMetrics = {
   pricedSignedCount: number
   /** 签收但没匹配到区域价格的件数：这些单没计钱，页面要标出来 */
   unpricedSignedCount: number
+  /** 丢失单号（按完结日），条数即丢失量。司机层只有库外丢失 */
+  lossInWaybillNos: string[]
+  lossOutWaybillNos: string[]
   quadrant: DispatchQuadrant
 }
 
@@ -226,6 +229,8 @@ export type DispatchPerformanceResult = {
   endDate: string
   /** 区间内实际有数据的到件日 */
   arrivalDates: string[]
+  /** 派签未结算、没计入汇总的到件日 */
+  skippedArrivalDates: string[]
   /** 日历上出仓趟已该跑完、台账里却没有跑过记录的到件日 = 结算任务真的漏跑的天（服务端已算好） */
   missingDates: string[]
   overall: DispatchMetrics

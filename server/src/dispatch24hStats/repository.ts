@@ -97,6 +97,9 @@ export type DispatchPerformanceMetrics = {
   pricedSignedCount: number
   /** 签收但没匹配到价格的件数：这些单没计钱，页面要显式标出来 */
   unpricedSignedCount: number
+  /** 丢失单号（按完结日），条数即丢失量。司机层只有库外丢失 */
+  lossInWaybillNos: string[]
+  lossOutWaybillNos: string[]
   quadrant: DispatchPerformanceQuadrant
 }
 
@@ -150,6 +153,8 @@ export type DispatchPerformanceQueryResult = {
    */
   whitelistTotal: number
   suppliers: DispatchPerformanceSupplierNode[]
+  /** 派签未结算、整天没计入汇总的到件日 */
+  skippedArrivalDates: string[]
 }
 
 function rate(numerator: number, total: number): number | null {
@@ -193,7 +198,12 @@ type Acc = {
   excludedPriorityNextDaySignCount: number
   /** 累加范围内是否每一行的派签都已结算；只要混进一行未结算就为 false */
   dispatchSettled: boolean
+  /** 用 Set：同一单命中多个供应商单位时，站点合计只算一次 */
+  lossIn: Set<string>
+  lossOut: Set<string>
 }
+
+type LossAccKey = 'lossIn' | 'lossOut'
 
 type ExcludedAccKey = 'excludedSignCount' | 'excludedNextDaySignCount' | 'excludedPriorityNextDaySignCount'
 
@@ -223,6 +233,8 @@ function newAcc(): Acc {
     excludedNextDaySignCount: 0,
     excludedPriorityNextDaySignCount: 0,
     dispatchSettled: true,
+    lossIn: new Set(),
+    lossOut: new Set(),
   }
 }
 
@@ -232,7 +244,7 @@ function newAcc(): Acc {
  */
 function addToAcc(
   acc: Acc,
-  row: Omit<Acc, 'dispatchSettled' | ExcludedAccKey> & {
+  row: Omit<Acc, 'dispatchSettled' | ExcludedAccKey | LossAccKey> & {
     dispatchSettled: boolean
     excludedSignCount?: number
     excludedNextDaySignCount?: number
@@ -329,6 +341,8 @@ export function toMetrics(acc: Acc): DispatchPerformanceMetrics {
     courierProfit: money(acc.courierProfit),
     pricedSignedCount: acc.pricedSignedCount,
     unpricedSignedCount: acc.unpricedSignedCount,
+    lossInWaybillNos: [...acc.lossIn],
+    lossOutWaybillNos: [...acc.lossOut],
     quadrant: {
       exitMetSignMet: acc.exitMetSignMet,
       exitMetSignUnmet: acc.exitMetSignUnmet,
@@ -522,7 +536,7 @@ function pushCapped(target: string[], value: unknown): void {
  * 累加所需的最小行形状：来自日度表，但只声明真正用到的列，
  * 好让 buildDispatchPerformanceTree 能脱离数据库单测。
  */
-export type DispatchPerformanceStatRow = Omit<Acc, 'dispatchSettled' | ExcludedAccKey> & {
+export type DispatchPerformanceStatRow = Omit<Acc, 'dispatchSettled' | ExcludedAccKey | LossAccKey> & {
   arrivalDate: string
   supplierKey: string
   supplierName: string
@@ -561,6 +575,18 @@ function resolveForeignVendorName(
   return owner?.supplierName
 }
 
+export type DispatchPerformanceLossInput = {
+  supplierKey: string
+  supplierName: string
+  vendorCode: string
+  routeCode: string
+  courierCode: string
+  courierName: string
+  isWhitelist: boolean
+  waybillNo: string
+  lossType: string
+}
+
 /**
  * 把日度格子累加成「站点 → 供应商 → 路由码 → 司机」四层结果。纯函数，不碰数据库。
  *
@@ -578,10 +604,14 @@ export function buildDispatchPerformanceTree(
   includeWhitelist = false,
   /** 供应商单位索引（当前配置，非落库快照），用于给路由标注「所属供应商」；缺省 = 不标注 */
   routeOwnerUnits?: Map<string, SupplierUnit>,
+  /** 丢失明细：只有丢失没有到件的供应商/路由/司机也要建节点 */
+  losses: DispatchPerformanceLossInput[] = [],
 ): {
   overall: DispatchPerformanceMetrics
   whitelistTotal: number
   suppliers: DispatchPerformanceSupplierNode[]
+  /** 派签未结算、整天没计入汇总的到件日 */
+  skippedArrivalDates: string[]
 } {
   type DriverBucket = {
     courierCode: string
@@ -612,13 +642,7 @@ export function buildDispatchPerformanceTree(
   let overallWhitelistTotal = 0
   const suppliers = new Map<string, SupplierBucket>()
 
-  for (const row of rows) {
-    if (row.isWhitelist) {
-      overallWhitelistTotal += row.total
-      if (!includeWhitelist) continue // 剔除口径：这一格自此完全不存在
-    }
-    addToAcc(overallAcc, row)
-
+  const bucketsFor = (row: Omit<DispatchPerformanceLossInput, 'waybillNo' | 'lossType' | 'isWhitelist'>) => {
     let supplier = suppliers.get(row.supplierKey)
     if (!supplier) {
       supplier = {
@@ -630,15 +654,12 @@ export function buildDispatchPerformanceTree(
       }
       suppliers.set(row.supplierKey, supplier)
     }
-    addToAcc(supplier.acc, row)
 
     let route = supplier.routes.get(row.routeCode)
     if (!route) {
       route = { routeCode: row.routeCode, whitelistTotal: 0, acc: newAcc(), drivers: new Map() }
       supplier.routes.set(row.routeCode, route)
     }
-    if (row.isWhitelist) route.whitelistTotal += row.total
-    addToAcc(route.acc, row)
 
     let driver = route.drivers.get(row.courierCode)
     if (!driver) {
@@ -653,11 +674,43 @@ export function buildDispatchPerformanceTree(
       }
       route.drivers.set(row.courierCode, driver)
     }
+    return { supplier, route, driver }
+  }
+
+  /**
+   * 未结算的到件日整天跳过，否则一天漏结算会让整个区间的派签率全变「结算中」。
+   * 整天跳过而不是只跳派签指标：前端多处拿 达标数/total 现算率，分母必须同一批天。
+   * 一天都没结算时照常汇总，好让出仓数据看得见。
+   */
+  const hasSettled = rows.some((r) => r.dispatchSettled)
+  const skippedArrivalDates = hasSettled
+    ? [...new Set(rows.filter((r) => !r.dispatchSettled).map((r) => r.arrivalDate))].sort()
+    : []
+
+  for (const row of rows) {
+    if (hasSettled && !row.dispatchSettled) continue
+    if (row.isWhitelist) {
+      overallWhitelistTotal += row.total
+      if (!includeWhitelist) continue // 剔除口径：这一格自此完全不存在
+    }
+    const { supplier, route, driver } = bucketsFor(row)
+    addToAcc(overallAcc, row)
+    addToAcc(supplier.acc, row)
+    if (row.isWhitelist) route.whitelistTotal += row.total
+    addToAcc(route.acc, row)
     addToAcc(driver.acc, row)
     pushCapped(driver.neverSignedWaybillNos, row.neverSignedWaybillNos)
     pushCapped(driver.lateSignedWaybillNos, row.lateSignedWaybillNos)
     pushCapped(driver.problemWaybillNos, row.problemWaybillNos)
     pushCapped(driver.before11UnmetWaybillNos, row.before11UnmetWaybillNos)
+  }
+
+  for (const loss of losses) {
+    if (loss.isWhitelist && !includeWhitelist) continue
+    const { supplier, route, driver } = bucketsFor(loss)
+    for (const acc of [overallAcc, supplier.acc, route.acc, driver.acc]) {
+      ;(loss.lossType === 'in' ? acc.lossIn : acc.lossOut).add(loss.waybillNo)
+    }
   }
 
   // 排序统一按「高优件次日完成率从低到高」：分析页要先看到最差的那几家/几条路由/几个司机；
@@ -699,6 +752,7 @@ export function buildDispatchPerformanceTree(
     overall: toMetrics(overallAcc),
     whitelistTotal: overallWhitelistTotal,
     suppliers: supplierNodes,
+    skippedArrivalDates,
   }
 }
 
@@ -783,10 +837,19 @@ export async function queryDispatchPerformance(params: {
   ]
   if (supplierKeys?.length) conditions.push(inArray(t.supplierKey, supplierKeys))
 
-  const [rows, exceptionsByCell, routeOwnerUnits] = await Promise.all([
+  const loss = schema.dispatchPerformanceLossWaybills
+  const lossConditions = [
+    eq(loss.stationCode, stationCode),
+    gte(loss.closeDate, startDate),
+    lte(loss.closeDate, endDate),
+  ]
+  if (supplierKeys?.length) lossConditions.push(inArray(loss.supplierKey, supplierKeys))
+
+  const [rows, exceptionsByCell, routeOwnerUnits, losses] = await Promise.all([
     db.select().from(t).where(and(...conditions)),
     fetchExceptionWaybillsByCell({ stationCode, startDate, endDate, supplierKeys }),
     resolveRouteOwnerUnits(stationCode),
+    db.select().from(loss).where(and(...lossConditions)),
   ])
 
   // 报备只在这里生效一次：与该格子当前的 neverSignedWaybillNos 求交集，不信任报备时刻的快照——
@@ -808,6 +871,9 @@ export async function queryDispatchPerformance(params: {
       })
     : rows
 
+  const tree = buildDispatchPerformanceTree(enrichedRows, includeWhitelist, routeOwnerUnits, losses)
+  const skipped = new Set(tree.skippedArrivalDates)
+
   return {
     stationCode,
     startDate,
@@ -815,8 +881,10 @@ export async function queryDispatchPerformance(params: {
     // 跟着口径走：剔除白名单时，只有白名单数据的那天就是「这天没数据」
     arrivalDates: [
       ...new Set(rows.filter((r) => includeWhitelist || !r.isWhitelist).map((r) => r.arrivalDate)),
-    ].sort(),
-    ...buildDispatchPerformanceTree(enrichedRows, includeWhitelist, routeOwnerUnits),
+    ]
+      .filter((date) => !skipped.has(date))
+      .sort(),
+    ...tree,
   }
 }
 
@@ -946,6 +1014,12 @@ export async function purgeOldDispatchPerformanceStats(
   await db
     .delete(schema.dispatchPerformanceSettledBatches)
     .where(sql`${schema.dispatchPerformanceSettledBatches.arrivalDate} < ${cutoff}`)
+  await db
+    .delete(schema.dispatchPerformanceLossWaybills)
+    .where(sql`${schema.dispatchPerformanceLossWaybills.closeDate} < ${cutoff}`)
+  await db
+    .delete(schema.dispatchPerformanceLossSettled)
+    .where(sql`${schema.dispatchPerformanceLossSettled.closeDate} < ${cutoff}`)
   return deleted.length
 }
 

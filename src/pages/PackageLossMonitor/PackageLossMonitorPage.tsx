@@ -38,6 +38,10 @@ export default function PackageLossMonitorPage() {
           stationLabel={v.stationLabel}
           dateRange={v.dateRange}
           onDateRangeChange={v.setDateRange}
+          orderNoInput={v.orderNoInput}
+          onOrderNoInputChange={v.setOrderNoInput}
+          includeStagnant={v.includeStagnant}
+          onIncludeStagnantChange={v.setIncludeStagnant}
           isQuerying={v.isQuerying}
           isAnalyzing={v.isAnalyzing}
           isPaused={v.isPaused}

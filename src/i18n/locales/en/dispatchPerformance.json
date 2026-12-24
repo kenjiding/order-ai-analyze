@@ -80,6 +80,7 @@
     "before11HubExitRate": "Before 11am dispatch",
     "signRate24h": "Delivered within 24",
     "settling": "Settling",
+    "skippedDates": "Dispatch not settled for these arrival dates; excluded from the totals: {{dates}}",
     "settleOverdue": "Overdue (retry window passed, won't auto-complete — check the scheduled job)",
     "signPendingHint": "Wait for the 24h window to close; the next day's scheduled job will fill it in",
     "exitMetSignUnmet": "On-time hub exit, dispatch overdue",
@@ -90,7 +91,9 @@
     "whitelistModeExclude": "Exclude whitelist",
     "whitelistModeInclude": "All data",
     "exportButton": "Export data",
-    "exportEmpty": "No data to export for this range"
+    "exportEmpty": "No data to export for this range",
+    "lossTotal": "Lost parcels",
+    "lossHint": "In-hub {{in}} · Out {{out}} (by closure date)"
   },
   "ranking": {
     "title": "Supplier composite ranking",
@@ -199,7 +202,12 @@
     "unpricedTag": "{{count}} unpriced",
     "unpricedTooltip": "{{count}} signed parcel(s) have no price for their postcode + suburb in Region Package Prices, so their amount is not included.",
     "profitPartialTag": "settled days only",
-    "profitPartialTooltip": "Some arrival dates in this range are not settled yet, so no amount exists for them. This figure covers only the settled days, not the whole range."
+    "profitPartialTooltip": "Some arrival dates in this range are not settled yet, so no amount exists for them. This figure covers only the settled days, not the whole range.",
+    "lossIn": "In-hub loss",
+    "lossOut": "Out-of-hub loss",
+    "unattributed": "Unattributed",
+    "loss": "Lost parcels",
+    "lossValue": "In-hub {{in}}, Out {{out}}"
   },
   "profitStability": {
     "title": "Profit Stability",
@@ -346,8 +354,12 @@
       "neverSigned": "Never signed",
       "lateSigned": "Late signed",
       "problem": "Problem waybill",
-      "before11Unmet": "Not hub-exited before 11am"
-    }
+      "before11Unmet": "Not hub-exited before 11am",
+      "lossIn": "In-hub loss",
+      "lossOut": "Out-of-hub loss"
+    },
+    "colLossIn": "In-hub loss",
+    "colLossOut": "Out-of-hub loss"
   },
   "toast": {
     "loadError": "Failed to load",

@@ -49,6 +49,7 @@ import {
   aggregateDispatchPerformanceCells,
   type DispatchPerformanceCell,
 } from './aggregateCells'
+import { settleStationLosses } from './lossStats'
 import { loadPriceBook } from '../regionPackagePrices'
 import {
   listSettledArrivalDates,
@@ -132,6 +133,8 @@ export type StationTarget = {
   tz: AusTz
   /** 触发结算的本地时刻 HH:mm，按 tz 判定 */
   settleTime: string
+  /** 站点展示名，丢失单按「派送站点」过滤用 */
+  stationName: string
   scopes: Dispatch24hScope[]
   supplierUnits: SupplierUnitIndex
   /** 「这天算不算开仓分拣」的到件量阈值，来自站点配置，未设置时沿用全局 MIN_SORTING_WAYBILLS */
@@ -233,6 +236,7 @@ export async function resolveStationTargets(): Promise<StationTarget[]> {
     if (scopes.length === 0) continue
     targets.push({
       stationCode,
+      stationName: config.stationName,
       ...calendar,
       settleTime: normalizeSettleTime(config.settleTime),
       scopes,
@@ -526,6 +530,15 @@ export async function runDispatchPerformanceDailyStats(): Promise<void> {
             )
           }
         }
+      }
+
+      // 丢失按完结日固化，与到件批次、是否开仓无关；失败不影响上面两趟，补跑窗口内会重试
+      try {
+        const dates = await withSettleLock(() => settleStationLosses(token, target, nowMs))
+        settledCount += dates.length
+      } catch (err) {
+        failedCount += 1
+        console.error(`${LABEL} ✗ station=${target.stationCode} stage=loss:`, err instanceof Error ? err.message : err)
       }
     }
 

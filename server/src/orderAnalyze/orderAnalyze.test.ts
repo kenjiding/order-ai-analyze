@@ -986,6 +986,87 @@ test('同城上游仓真实扫描可作为 DS 内部转发入库依据', () => {
   assert.equal(normalizeSubType({ lossScope: '库内丢失', facts }), '疑似派件员窃取')
 })
 
+// System「已揽收」把责任段切回 Center 后，Center 的真实扫描与当前段之间隔着纯系统的 DS 段（真实案例 3781061838577）
+const bounceBackTracks = (dsMiddle: ReturnType<typeof track>[]) => [
+  track(daysAgo(40, '13:30:36'), '【Adelaide Center】已到达。操作员【ADL-DC-Shruti】 。'),
+  track(daysAgo(40, '13:30:37'), '【Adelaide Center】完成待转发件，目的地【ADL DS】。操作员【System】'),
+  track(daysAgo(40, '13:30:38'), '【ADL DS】已到达。操作员【System】 。'),
+  ...dsMiddle,
+  track(daysAgo(40, '13:30:51'), '【Adelaide Center】已揽收, 操作员【System】。'),
+  track(daysAgo(39), '【ADL DS】派送任务已分配给派件员(派件员：A,电话：***)。 操作员【cornerstone】'),
+  track(daysAgo(39, '11:00:00'), '【ADL DS】包裹已取消分配给[A]。操作员【ADL OP1】'),
+  track(daysAgo(36), '【ADL DS】派送任务已分配给派件员(派件员：B,电话：***)。 操作员【cornerstone】'),
+  track(daysAgo(36, '11:00:00'), '【ADL DS】包裹已取消分配给[B]。操作员【ADL OP1】'),
+]
+
+test('同城责任段来回切换时仍能回溯到上游真实扫描，不得判虚假转运', () => {
+  const facts = deriveTrackFacts(bounceBackTracks([]))
+  assert.equal(facts.hasRealOperatorScan, true)
+  assert.equal(facts.inWarehouseStartTime, daysAgo(40, '13:30:36'))
+  assert.notEqual(classifyOrderFromFacts({ orderNo: '3781061838577', facts }).lossScope, '虚假转运')
+})
+
+test('回溯不得越过出库复用更早的扫描', () => {
+  const facts = deriveTrackFacts(
+    bounceBackTracks([
+      track(daysAgo(40, '13:30:40'), '【ADL DS】包裹正在派送中(派件员: A,ID: D001,电话: ***)', 'delivery'),
+    ])
+  )
+  assert.equal(facts.hasRealOperatorScan, false)
+})
+
+test('隔段回溯到的扫描之后出过库，不得复用', () => {
+  const [scan, ...rest] = bounceBackTracks([])
+  const facts = deriveTrackFacts([
+    scan,
+    track(daysAgo(40, '13:30:36'), '【Adelaide Center】包裹正在派送中(派件员: A,ID: D001,电话: ***)', 'delivery'),
+    ...rest,
+  ])
+  assert.equal(facts.hasRealOperatorScan, false)
+})
+
+// 签收后撤销（真实案例 6112526173028）：带【已撤消】的签收，以及轨迹状态为「已签收」的费用撤销行，都不得算完结
+const signedThen = (after: ReturnType<typeof track>[]) => [
+  track(daysAgo(40), '【ADL DS】已到达。操作员【ADL-DC-Tong】 。'),
+  track(daysAgo(39), '【ADL DS】签收成功，操作员【D1】【已撤消】【View Proof】', '', '派送'),
+  track(daysAgo(20, '12:23:44'), '【】已撤销费用收银确认，撤销原因:【司机操作错误】。操作员【A】', '', '已签收'),
+  ...after,
+]
+
+test('撤销签收后此前的签收全部失效，回到正常超时判定', () => {
+  const tracks = signedThen([
+    track(daysAgo(20, '12:24:07'), '撤销签收。操作员【A】', '', '派送'),
+    track(daysAgo(20, '12:38:22'), '【ADL DS】已盘点，库位编号[01]。操作员【ADL-前台】'),
+  ])
+  const facts = deriveTrackFacts(tracks)
+  assert.equal(facts.hasDeliveryCompletion, false)
+  assert.equal(classifyOrderFromFacts({ orderNo: '6112526173028', facts }).lossScope, '库内丢失')
+  assert.match(summarizeTracks(tracks), /【View Proof】 \| （已撤销，无效）/)
+})
+
+test('撤销后重新签收仍算完结', () => {
+  const facts = deriveTrackFacts(
+    signedThen([
+      track(daysAgo(20, '12:24:07'), '撤销签收。操作员【A】', '', '派送'),
+      track(daysAgo(19), '【ADL DS】签收成功，操作员【D1】', '', '派送'),
+    ])
+  )
+  assert.equal(facts.deliveryCompletionTime, daysAgo(19))
+})
+
+test('撤销标记只作用于签收事件，问题件不加注「已撤销」', () => {
+  const summary = summarizeTracks([track(daysAgo(1), '【ADL DS】登记问题件[其他], 操作员【D1】【已撤消】')])
+  assert.doesNotMatch(summary, /已撤销，无效/)
+})
+
+test('问题件备注里手打「撤销签收」不算撤销动作', () => {
+  const facts = deriveTrackFacts([
+    track(daysAgo(3), '【ADL DS】签收成功，操作员【D1】', '', '派送'),
+    track(daysAgo(2), '【ADL DS】登记问题件[其他]撤销签收, 操作员【D1】。'),
+  ])
+  assert.equal(facts.hasDeliveryCompletion, true)
+})
+
 test('当前责任段真实出库超阈值且未回仓满足库外事实', () => {
   const facts = deriveTrackFacts([
     track(daysAgo(17), '【ADL DS】包号[2603191734601]已到达。操作员【ADL-DC-Tong】 。'),

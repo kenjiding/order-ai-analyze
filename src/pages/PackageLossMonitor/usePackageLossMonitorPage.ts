@@ -4,6 +4,7 @@ import { PERMISSION_KEYS } from '../../hooks/usePermission'
 import { useAppSettings } from '../../context/AppSettingsContext'
 import { useGlobalFilterStore } from '../../stores/globalFilterStore'
 import { showToast } from '../../utils/toast'
+import { parseOrderNumbersUnique } from '../../utils/orderNoInput'
 import { plT } from './packageLossI18n'
 import { DEFAULT_POST_FILTER_CONFIG } from '../OrderExceptionManagement/postFilter/defaults'
 import { applyPostFilter } from '../OrderExceptionManagement/postFilter/applyPostFilter'
@@ -43,6 +44,8 @@ export function usePackageLossMonitorPage() {
     dayjs().subtract(30, 'day'),
     dayjs(),
   ])
+  const [orderNoInput, setOrderNoInput] = useState('')
+  const [includeStagnant, setIncludeStagnant] = useState(true)
   const [isQuerying, setIsQuerying] = useState(false)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [queryMeta, setQueryMeta] = useState<InHubPackageLossWaybills | null>(null)
@@ -134,23 +137,28 @@ export function usePackageLossMonitorPage() {
       showToast(plT('toast.invalidIdleDays'), 'error')
       return
     }
+    const manualNos = parseOrderNumbersUnique(orderNoInput)
+    if (!includeStagnant && manualNos.length === 0) {
+      showToast(plT('toast.noInput'), 'error')
+      return
+    }
+    // 时间范围只用于滞留数据取号，不勾选时不校验
     const [startAt, endAt] = dateRange
-    if (!startAt || !endAt || !startAt.isValid() || !endAt.isValid()) {
-      showToast(plT('toast.invalidTimeRange'), 'error')
-      return
-    }
-    if (endAt.isBefore(startAt)) {
-      showToast(plT('toast.endBeforeStart'), 'error')
-      return
-    }
-    const diffDays = endAt.diff(startAt, 'day', true)
-    if (diffDays > MAX_QUERY_RANGE_DAYS) {
-      showToast(plT('toast.rangeTooLong'), 'error')
-      return
+    if (includeStagnant) {
+      if (!startAt || !endAt || !startAt.isValid() || !endAt.isValid()) {
+        showToast(plT('toast.invalidTimeRange'), 'error')
+        return
+      }
+      if (endAt.isBefore(startAt)) {
+        showToast(plT('toast.endBeforeStart'), 'error')
+        return
+      }
+      if (endAt.diff(startAt, 'day', true) > MAX_QUERY_RANGE_DAYS) {
+        showToast(plT('toast.rangeTooLong'), 'error')
+        return
+      }
     }
     const timeoutDays = Math.floor(lossTimeoutDays)
-    const start = startAt.startOf('day').format(DATE_TIME_FORMAT)
-    const end = endAt.endOf('day').format(DATE_TIME_FORMAT)
 
     const runId = analyzeRunIdRef.current + 1
     analyzeRunIdRef.current = runId
@@ -162,14 +170,28 @@ export function usePackageLossMonitorPage() {
 
     let waybillNos: string[]
     try {
-      const fetched = await postInHubPackageLossWaybills({ imileToken: token, stationCode, start, end })
+      const fetched = includeStagnant
+        ? await postInHubPackageLossWaybills({
+            imileToken: token,
+            stationCode,
+            start: startAt.startOf('day').format(DATE_TIME_FORMAT),
+            end: endAt.endOf('day').format(DATE_TIME_FORMAT),
+          })
+        : null
       if (isStaleRun()) return
-      setQueryMeta(fetched)
-      if (fetched.waybillNos.length === 0) {
+      // 手动输入与滞留数据合并去重后再分析
+      waybillNos = [...new Set([...manualNos, ...(fetched?.waybillNos ?? [])])]
+      setQueryMeta({
+        byScanType: {},
+        ...fetched,
+        waybillNos,
+        total: waybillNos.length,
+        manualCount: manualNos.length,
+      })
+      if (waybillNos.length === 0) {
         showToast(plT('toast.noOrders'), 'error')
         return
       }
-      waybillNos = fetched.waybillNos
     } catch (e) {
       if (isStaleRun()) return
       showToast((e as Error).message || plT('toast.queryFailed'), 'error')
@@ -248,7 +270,7 @@ export function usePackageLossMonitorPage() {
     } else {
       showToast(plT('toast.partialFailed', { succeeded, failed }), 'error')
     }
-  }, [clearPause, dateRange, imileToken, lossTimeoutDays, resetResultView, stationCode, waitWhilePaused])
+  }, [clearPause, dateRange, imileToken, includeStagnant, lossTimeoutDays, orderNoInput, resetResultView, stationCode, waitWhilePaused])
 
   return {
     activeTab,
@@ -259,6 +281,10 @@ export function usePackageLossMonitorPage() {
     setDateRange,
     lossTimeoutDays,
     setLossTimeoutDays,
+    orderNoInput,
+    setOrderNoInput,
+    includeStagnant,
+    setIncludeStagnant,
     isQuerying,
     isAnalyzing,
     isPaused,

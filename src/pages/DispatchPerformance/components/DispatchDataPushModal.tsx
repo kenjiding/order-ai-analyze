@@ -29,18 +29,24 @@ type PushMode = 'individual' | 'merged'
 type PushState = Record<string, { status: DispatchPushCardStatus; error?: string }>
 type Translate = (key: string, options?: Record<string, unknown>) => string
 
+/** 推送给外部的区间要注明跳过的未结算日，否则收件人以为包含了全部天数 */
+function skippedNote(dates: string[]): string {
+  return dates.length ? `（不含未结算的 ${dates.join('、')}）` : ''
+}
+
 function buildPushCaption(params: {
   stationName: string
   startDate: string
   endDate: string
+  skippedArrivalDates: string[]
   supplierName: string
 }): string {
-  return `**${params.stationName} 出仓派签达成分析**\n${params.startDate} ~ ${params.endDate}\n供应商：${params.supplierName}`
+  return `**${params.stationName} 出仓派签达成分析**\n${params.startDate} ~ ${params.endDate}${skippedNote(params.skippedArrivalDates)}\n供应商：${params.supplierName}`
 }
 
 /** 合并排名推送模式下的文案：不点名单个供应商，因为这张图要发给多家群 */
-function buildMergedPushCaption(params: { stationName: string; startDate: string; endDate: string }): string {
-  return `**${params.stationName} 出仓派签达成分析 · 供应商综合排名**\n${params.startDate} ~ ${params.endDate}`
+function buildMergedPushCaption(params: { stationName: string; startDate: string; endDate: string; skippedArrivalDates: string[] }): string {
+  return `**${params.stationName} 出仓派签达成分析 · 供应商综合排名**\n${params.startDate} ~ ${params.endDate}${skippedNote(params.skippedArrivalDates)}`
 }
 
 /** 把已经截好的一张图推给某供应商匹配到的全部目标（webhook/飞书群），两种推送模式共用这段 */
@@ -161,6 +167,7 @@ export function DispatchDataPushModal({
   stationName,
   startDate,
   endDate,
+  skippedArrivalDates,
   suppliers,
   dayCount,
   rankingWeights,
@@ -171,6 +178,7 @@ export function DispatchDataPushModal({
   stationName: string
   startDate: string
   endDate: string
+  skippedArrivalDates: string[]
   suppliers: DispatchSupplierNode[]
   dayCount: number
   /** 「供应商综合排名」当前生效的权重（页面上调整过就带调整后的），推送预览用同一份口径 */
@@ -301,7 +309,7 @@ export function DispatchDataPushModal({
         }
         errCount += previewSuppliers.length
       } else {
-        const content = buildMergedPushCaption({ stationName, startDate, endDate })
+        const content = buildMergedPushCaption({ stationName, startDate, endDate, skippedArrivalDates })
         for (const supplier of previewSuppliers) {
           const targets = matchSupplierPushTargets(supplier.vendorCode, pushConfigIds, catalog)
           if (targets.length === 0) {
@@ -356,7 +364,7 @@ export function DispatchDataPushModal({
           continue
         }
 
-        const content = buildPushCaption({ stationName, startDate, endDate, supplierName: supplier.supplierName })
+        const content = buildPushCaption({ stationName, startDate, endDate, supplierName: supplier.supplierName, skippedArrivalDates })
         const result = await sendCapturedImageToTargets({ supplier, targets, dataUrl, content, setPushState, t })
         if (result === 'ok') okCount += 1
         else errCount += 1
