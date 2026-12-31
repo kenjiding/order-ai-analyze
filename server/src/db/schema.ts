@@ -465,7 +465,7 @@ export const workOrderPushSchedules = pgTable('work_order_push_schedules', {
   /** 每天检查的推送时间点列表 [{id, time}]，time 格式 HH:mm（按拥有者账号所属州本地时间） */
   pushTimes: jsonb('push_times').notNull().default([]),
   isEnabled: boolean('is_enabled').notNull().default(true),
-  /** 定时查询使用的处理站点编码（handlerStationCode），只检查该站点的未处理工单 */
+  /** 查询使用的站点编码（作为 hubcode 请求头传给 iMile），只检查该站点的未处理工单 */
   stationCode: varchar('station_code', { length: 64 }).notNull().default(''),
   /** 本条配置启用的供应商配置 id 列表，取代原来全局共享的 supplierConfigScopeBindings */
   pushConfigIds: jsonb('push_config_ids').notNull().default([]),

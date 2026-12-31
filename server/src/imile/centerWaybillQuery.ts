@@ -9,11 +9,11 @@ import { IMILE_DS_SAAS_TMS_PORTAL } from './portal'
 import { normalizeImileToken, sleep } from './shared'
 
 /** 以下常量/工具函数导出给 aiAnalysis/centerWaybillQueryTool.ts 复用，自己重新编排带进度上报的建任务/轮询/下载流程；
- * fetchCenterWaybillQueryRows 本身不变，workOrderPushWaybills.ts 等现有调用方不受影响 */
+ * fetchCenterWaybillQueryRows 本身不变，dispatch24hStats/lossStats.ts 等现有调用方不受影响 */
 export const BIZ_TYPE = 290100
 export const MODULE_ID = 10002
 export const JOB_NAME = '中心运单查询'
-/** 与直连 searchWaybill 共用同一个 saastms 运单查询页（workOrderPushWaybills.ts 原来的门户头） */
+/** 与直连 searchWaybill 共用同一个 saastms 运单查询页 */
 export const PAGE = { envPrefix: 'IMILE_CENTER_WAYBILL_EXPORT', defaults: IMILE_DS_SAAS_TMS_PORTAL }
 
 /** iMile 中心运单查询（导出）单次最多支持 9999 个单号，不是原 searchWaybill 那个 1000 的限制 */

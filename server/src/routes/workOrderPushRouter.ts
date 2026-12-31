@@ -9,7 +9,6 @@ import { getRegionNow } from '../imile/inboundWaybillIndex'
 import { resolveRegionTz } from '../imile/ausTimezone'
 import { listPushableSupplierPushConfigsByIds, parsePushConfigIds } from '../supplierPushConfigs'
 import {
-  computeUnprocessedTicketWindow,
   executeWorkOrderPush,
   hasWorkOrderPushImileToken,
   readWorkOrderPushImileToken,
@@ -299,13 +298,10 @@ workOrderPushRouter.post('/schedules/:id/push-now', async (req: AuthenticatedReq
 
     const tz = resolveRegionTz(req.authUser?.regionCode)
     const { dateStr: baseDate, timeHHmm: pushTime } = getRegionNow(tz)
-    const { startTime, endTime } = computeUnprocessedTicketWindow(tz)
 
     const result = await executeWorkOrderPush({
       token,
       stationCode,
-      startTime,
-      endTime,
       pushTime,
       baseDate,
       tz,

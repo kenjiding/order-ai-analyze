@@ -7,11 +7,10 @@ import { sendSupplierPushCard } from './sendSupplierPushCard'
 import { recordFeishuPushMessage } from './pushMessageRepository'
 import { envFirst } from '../imile/shared'
 import { getGlobalImileToken } from './globalImileToken'
-import { getRegionNow } from '../imile/inboundWaybillIndex'
-import { resolveRegionTz, type AusTz } from '../imile/ausTimezone'
+import { utcMsToLocalStr } from '../imile/inboundWaybillIndex'
+import { AUS_TZ, resolveRegionTz, type AusTz } from '../imile/ausTimezone'
 import { listPushableSupplierPushConfigsByIds, parsePushConfigIds, supplierDisplayName } from '../supplierPushConfigs'
-import { fetchUnprocessedTickets } from '../imile/vendorAnalysis'
-import { fetchWorkOrderWaybillVendors } from '../imile/workOrderPushWaybills'
+import { fetchWorkOrderPushTickets } from '../imile/vendorAnalysis'
 import { aggregateWorkOrderPush } from '../vendorAnalysis/workOrderPushAggregate'
 import {
   claimScheduledSlot,
@@ -50,24 +49,17 @@ export async function hasWorkOrderPushImileToken(
   return (await readWorkOrderPushImileToken(schedule)).length > 0
 }
 
-/** 按日期字符串做纯日历减法（不依赖时区毫秒换算，与前端 dayjs .subtract('day') 口径一致） */
-function subtractDaysFromDateStr(dateStr: string, days: number): string {
-  const [y, m, d] = dateStr.split('-').map(Number)
-  const dt = new Date(Date.UTC(y, m - 1, d))
-  dt.setUTCDate(dt.getUTCDate() - days)
-  return dt.toISOString().slice(0, 10)
-}
+const WINDOW_MS = 3 * 24 * 60 * 60 * 1000
 
 /**
- * 未处理工单查询窗口：与「供应商数据分析」的 unprocessedStartTime/yesterdayEndTime 公式一致——
- * 参考日期（今天）所在自然周的上周一 00:00:00 ~ 昨天 23:59:59。
- * 对应前端 src/pages/VendorAnalysis/useVendorAnalysisPage.ts 的 buildEnqueueParams。
+ * 工单创建时间窗口：推送时刻往前 3 天 ~ 推送时刻。
+ * 固定墨尔本时间，与 fetchWorkOrderPushTickets 的 timezone 请求头一致，不随账号所属州变化。
  */
-export function computeUnprocessedTicketWindow(tz: AusTz): { startTime: string; endTime: string } {
-  const { weekday, dateStr, prevDateStr } = getRegionNow(tz)
-  // weekday: 1=周一…7=周日；上周一 = 本周一（today - (weekday-1)）再往前 7 天
-  const lastMondayDateStr = subtractDaysFromDateStr(dateStr, weekday - 1 + 7)
-  return { startTime: `${lastMondayDateStr} 00:00:00`, endTime: `${prevDateStr} 23:59:59` }
+export function computeWorkOrderPushWindow(nowMs: number = Date.now()): { startTime: string; endTime: string } {
+  return {
+    startTime: utcMsToLocalStr(nowMs - WINDOW_MS, AUS_TZ.Melbourne),
+    endTime: utcMsToLocalStr(nowMs, AUS_TZ.Melbourne),
+  }
 }
 
 export type WorkOrderPushResult = {
@@ -77,14 +69,12 @@ export type WorkOrderPushResult = {
 }
 
 /**
- * 工单推送核心：拉未处理工单 → 按 waybillNo 解析供应商归属 → 聚合 → 按供应商逐个推送（该供应商无未处理工单则不推送）。
+ * 工单推送核心：拉该站点近 3 天未处理工单 → 筛责任方为供应商的并按责任供应商编码聚合 → 按供应商逐个推送（该供应商无未处理工单则不推送）。
  * 供定时任务与「立即推送」复用。
  */
 export async function executeWorkOrderPush(params: {
   token: string
   stationCode: string
-  startTime: string
-  endTime: string
   pushTime: string
   baseDate: string
   tz: AusTz
@@ -98,44 +88,41 @@ export async function executeWorkOrderPush(params: {
    */
   perConfigDedupe?: { jobKeyPrefix: string; slotKey: string }
 }): Promise<WorkOrderPushResult | { error: string }> {
-  const { token, stationCode, startTime, endTime, pushTime, baseDate, tz, configs, label, mentionEnabled, perConfigDedupe } =
+  const { token, stationCode, pushTime, baseDate, tz, configs, label, mentionEnabled, perConfigDedupe } =
     params
 
-  const ticketsRes = await fetchUnprocessedTickets(token, { startTime, endTime, stationCode })
+  const ticketsRes = await fetchWorkOrderPushTickets(token, { ...computeWorkOrderPushWindow(), stationCode })
   if (!ticketsRes.ok) {
     console.error(`${label} 未处理工单查询失败: ${ticketsRes.message}`)
     return { error: `未处理工单查询失败: ${ticketsRes.message}` }
   }
   const { normalTickets, complaintTickets, arbitrationTickets } = ticketsRes.data
 
-  const allWaybillNos = [...normalTickets, ...complaintTickets, ...arbitrationTickets]
-    .map((t) => (t && typeof t === 'object' ? (t as Record<string, unknown>).waybillNo : undefined))
-    .filter((no): no is string => typeof no === 'string' && no.trim().length > 0)
-
-  const vendorRes = await fetchWorkOrderWaybillVendors(token, allWaybillNos)
-  if (!vendorRes.ok) {
-    console.error(`${label} 运单供应商查询失败: ${vendorRes.message}`)
-    return { error: `运单供应商查询失败: ${vendorRes.message}` }
+  const { byVendor, nonVendorCount, missingVendorCodeCount } = aggregateWorkOrderPush(ticketsRes.data)
+  console.log(
+    `${label} 站点 ${stationCode} 未处理工单 普通=${normalTickets.length} 客诉=${complaintTickets.length} 仲裁=${arbitrationTickets.length}，责任方非供应商或未判责 ${nonVendorCount} 条不推送`,
+  )
+  if (missingVendorCodeCount > 0) {
+    console.warn(`${label} 有 ${missingVendorCodeCount} 条工单责任方为供应商但缺少责任供应商编码，已跳过`)
   }
-
-  const { byVendor, unmatchedCount } = aggregateWorkOrderPush({
-    normalTickets,
-    complaintTickets,
-    arbitrationTickets,
-    waybillVendorMap: vendorRes.data,
-  })
-  if (unmatchedCount > 0) {
-    console.warn(`${label} 有 ${unmatchedCount} 条工单未能解析出供应商归属（waybillNo 缺失或运单查询未命中），已跳过`)
+  const configuredCodes = new Set(configs.map((c) => c.vendorCode))
+  const unconfigured = [...byVendor.values()].filter((s) => !configuredCodes.has(s.vendorCode))
+  if (unconfigured.length > 0) {
+    console.warn(
+      `${label} 以下责任供应商有未处理工单，但未被本条推送配置选中，不推送: ${unconfigured
+        .map((s) => `${s.vendorCode}(${s.totalCount})`)
+        .join('、')}`,
+    )
   }
 
   let pushedCount = 0
   const errors: string[] = []
 
   for (const config of configs) {
-    // 工单按运单反查承运商归属，路由码不参与——「未选供应商」的配置在这里无从归属，
+    // 工单按责任供应商编码归属，路由码不参与——「未选供应商」的配置在这里无从归属，
     // 明确告警并跳过，不要让它静默地永远推 0 条
     if (!config.vendorCode.trim()) {
-      const detail = `${supplierDisplayName(config)}: 该供应商配置未选择供应商，工单推送按承运商归属，无法匹配工单`
+      const detail = `${supplierDisplayName(config)}: 该供应商配置未选择供应商，工单推送按责任供应商编码归属，无法匹配工单`
       console.warn(`${label} ${detail}`)
       errors.push(detail)
       continue
@@ -279,12 +266,9 @@ async function runOneScheduledPush(schedule: WorkOrderPushSchedule, regionCode: 
 
     console.log(`${label} 命中推送时间 time=${timeHHmm} baseDate=${dateStr}`)
 
-    const { startTime, endTime } = computeUnprocessedTicketWindow(tz)
     const result = await executeWorkOrderPush({
       token,
       stationCode,
-      startTime,
-      endTime,
       pushTime: timeHHmm,
       baseDate: dateStr,
       tz,

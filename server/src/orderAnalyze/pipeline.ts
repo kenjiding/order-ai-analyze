@@ -13,7 +13,7 @@ import {
 } from '../openaiOrderAnalyze'
 import type { LatestResponsibility, TrackFacts } from './types'
 import { classifyOrderFromFacts } from './decisionRules'
-import { isSorterChuteAssignmentEvent } from './trackFacts'
+import { ASSIGNED_DRIVER_NAME_RE, isSorterChuteAssignmentEvent } from './trackFacts'
 import { runWithWarehouseProfileContextAsync, type WarehouseConfigDto } from './warehouseProfiles'
 
 export type OrderAnalyzeAiProvider = 'openai' | 'deepseek'
@@ -93,7 +93,9 @@ const TRACK_ACTION_DELIMITER_RE = /[，,。(（[【]/
 function extractTrackResponsibilityDetail(content: string): { person: string; action: string } {
   if (isSorterChuteAssignmentEvent(content)) return { person: 'sorter', action: '格口' }
   const operatorMatch = TRACK_OPERATOR_RE.exec(content)
-  const person = operatorMatch?.[1]?.trim() || '—'
+  // 强派时操作员只是代扫，包裹实际由派件员派送，故「派送中」以派件员为责任人
+  const courier = content.includes('包裹正在派送中') ? ASSIGNED_DRIVER_NAME_RE.exec(content)?.[1]?.trim() : ''
+  const person = courier || operatorMatch?.[1]?.trim() || '—'
   const beforeOperator = content.slice(0, operatorMatch?.index ?? content.length)
   const afterSiteTag = beforeOperator.replace(/^[【[][^】\]]*[】\]]/, '')
   const afterDone = afterSiteTag.includes('已') ? afterSiteTag.slice(afterSiteTag.indexOf('已') + 1) : afterSiteTag
@@ -111,7 +113,10 @@ function buildLatestResponsibility(
   if (!owner || !time || !source) return null
 
   if (source === 'track') {
-    const evt = target?.tracks.find((e) => e.time === time)
+    const sameTimeTracks = target?.tracks.filter((e) => e.time === time) ?? []
+    // 强派的「分配」与「派送中」可能落在同一秒，库外责任须取真正出库的那条
+    const evt =
+      (owner === 'out_warehouse' && sameTimeTracks.find((e) => e.content.includes('包裹正在派送中'))) || sameTimeTracks[0]
     if (!evt) return { source, owner, time, displayTime: '—', person: '—', action: '—', noOperationDays }
     const { person, action } = extractTrackResponsibilityDetail(evt.content)
     return { source, owner, time, displayTime: evt.time, person, action, noOperationDays }

@@ -30,6 +30,7 @@
     "test:ai-analysis": "tsx --test src/aiAnalysis/*.test.ts src/aiAnalysis/core/*.test.ts src/aiAnalysis/metricEval/*.test.ts",
     "eval:ai-routing": "tsx --env-file=.env src/aiAnalysis/routingEval.ts",
     "eval:ai-metric": "tsx --env-file=.env src/aiAnalysis/metricEval/metricEvalCli.ts",
+    "test:work-order-push": "tsx --test src/vendorAnalysis/workOrderPushAggregate.test.ts",
     "test:scheduled-push": "tsx --test src/jobs/scheduledDueSlots.test.ts",
     "test:order-analyze-regression": "tsx src/orderAnalyze/regression/regressionCli.ts",
     "podman:build": "podman build -t warehouse-server:latest -f Containerfile .",

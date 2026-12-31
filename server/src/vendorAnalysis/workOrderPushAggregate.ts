@@ -1,8 +1,10 @@
 /**
- * 工单推送——把「未处理工单」原始行（普通/客诉/仲裁三类）按解析出的供应商归属分组聚合。
- * 供应商归属来自 waybillNo → courierVendorCode（见 imile/workOrderPushWaybills.ts），
- * 不用工单自带的 currentHandleCode/responsibleDeptCode（那是内部处理部门/责任人代码，未处理工单常常还没分配）。
+ * 工单推送——把「未处理工单」原始行（普通/客诉/仲裁三类）按责任供应商分组聚合。
+ * 只统计责任方 adjudicateResponsibleParty 为 Vendor 的工单，按 responsibleDeptCode 归属供应商；
+ * 责任方为空（尚未判责，普通/客诉工单常见）的不推送，这是业务规则，不做其他归属兜底。
  */
+
+const VENDOR_RESPONSIBLE_PARTY = 'Vendor'
 
 export type WorkOrderTicketType = 'normal' | 'complaint' | 'arbitration'
 
@@ -25,21 +27,26 @@ export type WorkOrderPushVendorSummary = {
 
 export type WorkOrderPushAggregateResult = {
   byVendor: Map<string, WorkOrderPushVendorSummary>
-  /** waybillNo 缺失或 searchWaybill 未查到供应商归属的工单数，仅用于日志可见性，不静默丢弃 */
-  unmatchedCount: number
+  /** 责任方不是供应商（含未判责）的工单数，仅用于日志可见性 */
+  nonVendorCount: number
+  /** 责任方是供应商但缺 responsibleDeptCode 的工单数，仅用于日志可见性 */
+  missingVendorCodeCount: number
 }
 
 type TicketRow = {
   waybillNo?: unknown
   orderCode?: unknown
   expectHandleTime?: unknown
+  adjudicateResponsibleParty?: unknown
+  responsibleDeptCode?: unknown
 }
 
-function readTicketDetail(row: unknown, type: WorkOrderTicketType): WorkOrderPushTicketDetail | null {
-  if (!row || typeof row !== 'object') return null
-  const t = row as TicketRow
-  const waybillNo = typeof t.waybillNo === 'string' ? t.waybillNo.trim() : ''
-  if (!waybillNo) return null
+function trimmed(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function readTicketDetail(t: TicketRow, type: WorkOrderTicketType): WorkOrderPushTicketDetail {
+  const waybillNo = trimmed(t.waybillNo)
   const orderCode = typeof t.orderCode === 'string' ? t.orderCode : String(t.orderCode ?? '')
   const expectHandleTime = typeof t.expectHandleTime === 'string' ? t.expectHandleTime : ''
   return { type, orderCode, waybillNo, expectHandleTime }
@@ -68,11 +75,10 @@ export function aggregateWorkOrderPush(input: {
   normalTickets: unknown[]
   complaintTickets: unknown[]
   arbitrationTickets: unknown[]
-  /** waybillNo -> courierVendorCode，来自 fetchWorkOrderWaybillVendors */
-  waybillVendorMap: Map<string, string>
 }): WorkOrderPushAggregateResult {
   const byVendor = new Map<string, WorkOrderPushVendorSummary>()
-  let unmatchedCount = 0
+  let nonVendorCount = 0
+  let missingVendorCodeCount = 0
 
   const groups: Array<{ rows: unknown[]; type: WorkOrderTicketType }> = [
     { rows: input.normalTickets, type: 'normal' },
@@ -82,18 +88,18 @@ export function aggregateWorkOrderPush(input: {
 
   for (const { rows, type } of groups) {
     for (const row of rows) {
-      const detail = readTicketDetail(row, type)
-      if (!detail) {
-        unmatchedCount += 1
+      const ticket = (row ?? {}) as TicketRow
+      if (trimmed(ticket.adjudicateResponsibleParty) !== VENDOR_RESPONSIBLE_PARTY) {
+        nonVendorCount += 1
         continue
       }
-      const vendorCode = input.waybillVendorMap.get(detail.waybillNo)
+      const vendorCode = trimmed(ticket.responsibleDeptCode)
       if (!vendorCode) {
-        unmatchedCount += 1
+        missingVendorCodeCount += 1
         continue
       }
       const summary = getOrCreateSummary(byVendor, vendorCode)
-      summary.tickets.push(detail)
+      summary.tickets.push(readTicketDetail(ticket, type))
       summary.totalCount += 1
       if (type === 'normal') summary.normalCount += 1
       else if (type === 'complaint') summary.complaintCount += 1
@@ -101,5 +107,5 @@ export function aggregateWorkOrderPush(input: {
     }
   }
 
-  return { byVendor, unmatchedCount }
+  return { byVendor, nonVendorCount, missingVendorCodeCount }
 }

@@ -66,11 +66,12 @@ function makeDsLmHeaders(token: string): Record<string, string> {
   })
 }
 
-function makeGlobalcsHeaders(token: string): Record<string, string> {
+function makeGlobalcsHeaders(token: string, hubcode?: string): Record<string, string> {
   return buildImilePortalHeaders({
     token,
     envPrefix: 'IMILE_GLOBALCS',
     defaults: IMILE_GLOBALCS_PORTAL,
+    overrides: { hubcode },
   })
 }
 
@@ -141,6 +142,32 @@ export async function fetchVendors(
   return { ok: true, data: items }
 }
 
+// iMile ticketQueryByWorkOrderType 硬限制：showCount 超过 100 直接业务报错「查询条数不能超过100条」
+const TICKET_PAGE_SIZE = 100
+
+type TicketPageInput = { currentPage: number; showCount: number }
+
+async function fetchAllTicketPages(options: {
+  url: string
+  headers: Record<string, string>
+  label: string
+  buildPageBody: (input: TicketPageInput) => Record<string, unknown>
+}): Promise<VendorAnalysisSuccess<unknown[]> | VendorAnalysisError> {
+  const { url, headers, label, buildPageBody } = options
+  const result = await fetchPaginatedResultRows({
+    label,
+    pageShowCount: TICKET_PAGE_SIZE,
+    buildPageBody,
+    requestPage: (body) => requestImileApi({ url, method: 'POST', headers, body, label }),
+  })
+  if (!result.ok) return { ok: false, status: result.status, message: result.message, rawText: result.rawText }
+  // 有数据却没有总条数：页数无从计算，明确报错，避免只拿到探测页的 1 条而静默漏单
+  if (result.totalResult <= 0 && result.records.length > 0) {
+    return { ok: false, status: 502, message: `${label}未返回总条数，无法分页` }
+  }
+  return { ok: true, data: result.records }
+}
+
 export type ComplaintTicketsParams = {
   startTime: string
   endTime: string
@@ -154,7 +181,7 @@ export async function fetchComplaintTickets(
   const url = envFirstOr(['IMILE_GLOBALCS_COMPLAINT_URL'], DEFAULT_COMPLAINT_URL)
   const headers = makeGlobalcsHeaders(normalizedToken)
 
-  const body = {
+  const buildPageBody = ({ currentPage, showCount }: TicketPageInput) => ({
     acceptCountry: resolveImileCountry(),
     adjudicateIsResponsible: '1',
     adjudicateReason: [],
@@ -163,7 +190,7 @@ export async function fetchComplaintTickets(
     channelList: [],
     createUserCode: '',
     currentHandlerCode: '',
-    currentPage: 1,
+    currentPage,
     dateSearchType: 'workOrderCreateDate',
     endTime: params.endTime,
     handlerStationCode: '',
@@ -180,7 +207,7 @@ export async function fetchComplaintTickets(
     scrollId: null,
     searchType: 'orderCode',
     searchValue: '',
-    showCount: 5000,
+    showCount,
     startTime: params.startTime,
     submitOcCodeList: [],
     submitRegionCode: '',
@@ -190,22 +217,14 @@ export async function fetchComplaintTickets(
     timeoutTypeList: [],
     typeIds: [],
     workOrderType: 'complaint',
-  }
+  })
 
-  const result = await requestImileApi({ url, method: 'POST', headers, body, label: '客诉工单查询' })
-  if (!result.ok) return { ok: false, status: result.status, message: result.message, rawText: result.rawText }
-
-  const json = result.json as Record<string, unknown>
-  const obj = json?.resultObject as Record<string, unknown> | null | undefined
-  const items = Array.isArray(obj?.results) ? (obj.results as unknown[]) : []
-  return { ok: true, data: items }
+  return fetchAllTicketPages({ url, headers, label: '客诉工单查询', buildPageBody })
 }
 
 export type UnprocessedTicketsParams = {
   startTime: string
   endTime: string
-  /** 处理站点编码，留空表示不限站点（原有行为） */
-  stationCode?: string
 }
 
 export type UnprocessedTicketsResult = {
@@ -222,14 +241,17 @@ async function fetchTicketsByWorkOrderType(
     workOrderType: string
     mainTypeId: string
     orderStatusList: string[]
-    stationCode: string
+    /** 显式指定 hubcode 请求头（决定接口返回哪个站点的工单）；不传走请求上下文 / 默认站点 */
+    hubcode?: string
+    /** 覆盖默认请求体字段 */
+    bodyOverrides?: Record<string, unknown>
   },
 ): Promise<VendorAnalysisSuccess<unknown[]> | VendorAnalysisError> {
   const normalizedToken = normalizeImileToken(token)
   const url = envFirstOr(['IMILE_GLOBALCS_COMPLAINT_URL'], DEFAULT_COMPLAINT_URL)
-  const headers = makeGlobalcsHeaders(normalizedToken)
+  const headers = makeGlobalcsHeaders(normalizedToken, params.hubcode)
 
-  const body = {
+  const buildPageBody = ({ currentPage, showCount }: TicketPageInput) => ({
     acceptCountry: resolveImileCountry(),
     adjudicateIsResponsible: '',
     adjudicateReason: [],
@@ -238,10 +260,10 @@ async function fetchTicketsByWorkOrderType(
     channelList: [],
     createUserCode: '',
     currentHandlerCode: '',
-    currentPage: 1,
+    currentPage,
     dateSearchType: 'workOrderCreateDate',
     endTime: params.endTime,
-    handlerStationCode: params.stationCode,
+    handlerStationCode: '',
     investigationResultList: [],
     mainTypeId: params.mainTypeId,
     orderCode: '',
@@ -255,7 +277,7 @@ async function fetchTicketsByWorkOrderType(
     scrollId: null,
     searchType: 'orderCode',
     searchValue: '',
-    showCount: 5000,
+    showCount,
     startTime: params.startTime,
     submitOcCodeList: [],
     submitRegionCode: '',
@@ -265,47 +287,44 @@ async function fetchTicketsByWorkOrderType(
     timeoutTypeList: [],
     typeIds: [],
     workOrderType: params.workOrderType,
-  }
+    ...params.bodyOverrides,
+  })
 
-  const label = `工单查询(${params.workOrderType})`
-  const result = await requestImileApi({ url, method: 'POST', headers, body, label })
-  if (!result.ok) return { ok: false, status: result.status, message: result.message, rawText: result.rawText }
+  return fetchAllTicketPages({ url, headers, label: `工单查询(${params.workOrderType})`, buildPageBody })
+}
 
-  const json = result.json as Record<string, unknown>
-  const obj = json?.resultObject as Record<string, unknown> | null | undefined
-  const items = Array.isArray(obj?.results) ? (obj.results as unknown[]) : []
-  return { ok: true, data: items }
+type TicketQueryScope = {
+  hubcode?: string
+  bodyOverrides?: Record<string, unknown>
+  /** 仲裁工单子类型，不传表示不限 */
+  arbitrationTypeIds?: string[]
 }
 
 export async function fetchUnprocessedTickets(
   token: string,
   params: UnprocessedTicketsParams,
+  { hubcode, bodyOverrides, arbitrationTypeIds = [] }: TicketQueryScope = {},
 ): Promise<VendorAnalysisSuccess<UnprocessedTicketsResult> | VendorAnalysisError> {
-  const stationCode = params.stationCode?.trim() ?? ''
+  const common = { startTime: params.startTime, endTime: params.endTime, hubcode, bodyOverrides }
   const [normalRes, complaintRes, arbitrationRes] = await Promise.all([
     fetchTicketsByWorkOrderType(token, {
-      startTime: params.startTime,
-      endTime: params.endTime,
+      ...common,
       workOrderType: 'normal',
       mainTypeId: '1084982732691562497',
       orderStatusList: ['pending', 'processing'],
-      stationCode,
     }),
     fetchTicketsByWorkOrderType(token, {
-      startTime: params.startTime,
-      endTime: params.endTime,
+      ...common,
       workOrderType: 'complaint',
       mainTypeId: '1084934573554556928',
       orderStatusList: ['pending', 'processing'],
-      stationCode,
     }),
     fetchTicketsByWorkOrderType(token, {
-      startTime: params.startTime,
-      endTime: params.endTime,
+      ...common,
       workOrderType: 'arbitration',
       mainTypeId: '1267665135288328192',
       orderStatusList: ['1', '3'],
-      stationCode,
+      bodyOverrides: { ...bodyOverrides, typeIds: arbitrationTypeIds },
     }),
   ])
 
@@ -321,6 +340,39 @@ export async function fetchUnprocessedTickets(
       arbitrationTickets: arbitrationRes.data,
     },
   }
+}
+
+/** 工单推送只关注这几类仲裁工单 */
+const WORK_ORDER_PUSH_ARBITRATION_TYPE_IDS = [
+  '1267666208967340032',
+  '1296116068410101761',
+  '1267665819257675777',
+  '1343665846769369088',
+]
+
+/**
+ * 工单推送专用：站点范围由 hubcode 请求头决定（实测请求体 handlerStationCode 留空即可），必须显式传配置的站点，
+ * 否则定时任务会落到默认站点、「立刻推送」会落到页面站点选择器。
+ * timezone 请求头同时影响 startTime/endTime 的解释和返回时间，固定 AUS（墨尔本），
+ * 与 computeWorkOrderPushWindow、卡片截止时间的解析口径一致；不影响查询 NZL 站点的工单。
+ */
+export async function fetchWorkOrderPushTickets(
+  token: string,
+  params: UnprocessedTicketsParams & { stationCode: string },
+): Promise<VendorAnalysisSuccess<UnprocessedTicketsResult> | VendorAnalysisError> {
+  return runWithImileCountry('AUS', () =>
+    fetchUnprocessedTickets(token, params, {
+      hubcode: params.stationCode,
+      bodyOverrides: {
+        acceptCountry: '',
+        querySource: 4,
+        claimAuditResults: [],
+        financeClaimProgresses: [],
+        isUploadClaimResult: '',
+      },
+      arbitrationTypeIds: WORK_ORDER_PUSH_ARBITRATION_TYPE_IDS,
+    }),
+  )
 }
 
 export type WaybillParams = {

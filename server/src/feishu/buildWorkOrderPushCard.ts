@@ -151,7 +151,7 @@ export function buildWorkOrderPushCard(params: {
           const overdue = isOverdue(t.expectHandleTime, nowMs)
           const deadlineValue = formatDeadline(t.expectHandleTime, tz)
           const deadline = colored(deadlineValue, overdue ? 'red' : 'grey')
-          return `· ${t.orderCode || '(no ticket no.)'} **Waybill** ${t.waybillNo} · **Deadline** ${deadline}`
+          return `· ${t.orderCode || '(no ticket no.)'} **Waybill** ${t.waybillNo || '-'} · **Deadline** ${deadline}`
         })
         if (group.length > MAX_TICKET_LINES) {
           lines.push(`+ ${group.length - MAX_TICKET_LINES} more`)

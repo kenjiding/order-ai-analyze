@@ -129,7 +129,7 @@ function countMaxConsecutiveAssignCancelPairs(
   return maxPairs
 }
 
-const ASSIGNED_DRIVER_NAME_RE = /派件员\s*[:：]\s*([^,，)）]+)/
+export const ASSIGNED_DRIVER_NAME_RE = /派件员\s*[:：]\s*([^,，)）]+)/
 const ASSIGNED_DRIVER_ID_RE = /\bID\s*[:：]\s*(D[0-9A-Za-z-]+)/i
 const CANCELLED_DRIVER_NAME_RE = /取消分配给\s*[[【]([^\]】]+)[\]】]/
 

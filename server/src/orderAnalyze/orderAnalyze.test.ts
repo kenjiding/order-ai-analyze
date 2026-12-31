@@ -14,7 +14,7 @@ import {
   stripStationLossClosureEvents,
   summarizeTracks,
 } from './trackFacts'
-import { formatCurrentResponsibilityParty } from './pipeline'
+import { formatCurrentResponsibilityParty, runOrderAnalyzePipeline } from './pipeline'
 import {
   classifyOperatorForWarehouse,
   findWarehouseProfileByName,
@@ -60,6 +60,7 @@ test('normalizeTrackEvent 保留完整业务文本仅去掉 HTML', () => {
     trackStageTx: '派送',
     content:
       '【ADL DS】包裹正在派送中(派件员: ADL-JC-city-A,ID: D001,电话: +61 412 345 678)。操作员【ADL-JC-city-A】',
+    proofFileKeys: undefined,
   })
 })
 
@@ -2440,4 +2441,56 @@ test('暂存后预约派送仍然释放冻结并恢复库内超时', () => {
   ])
   assert.equal(result.lossScope, '库内丢失')
   assert.equal(result.exceptionCategoryId, '扫描员丢失')
+})
+
+async function latestResponsibilityOf(tracks: TrackEvent[]) {
+  const { results } = await runOrderAnalyzePipeline({
+    targets: [{ orderNo: 'T1', tracks }],
+    aiProvider: 'deepseek',
+    enableAiExplain: false,
+  })
+  return results[0].latestResponsibility
+}
+
+test('强派：派送中的最新责任人取派件员，而不是代扫的操作员', async () => {
+  const latest = await latestResponsibilityOf([
+    track('2026-12-27 19:01:25', '【ADL DS】包裹正在派送中(派件员: ADL-Dar-085-Smiti Malik,ID: D21046283801,电话: ***)。操作员【ADL-DS-Mc-02】', 'delivery', '派送'),
+    track('2026-12-27 19:01:24', '【ADL DS】派送任务已分配给派件员(派件员：ADL-Dar-085-Smiti Malik,电话：***)，待派件员领取包裹。 操作员【ADL-DS-Mc-02】', '', '派送'),
+    track('2026-12-25 10:33:55', '【ADL DS】包裹已取消分配给[ADL-Dar-100-Waylon Chen]。操作员【ADL OP1】', '', '派送'),
+  ])
+
+  assert.equal(latest?.person, 'ADL-Dar-085-Smiti Malik')
+  assert.equal(latest?.owner, 'out_warehouse')
+  assert.equal(latest?.time, '2026-12-27 19:01:25')
+  assert.equal(latest?.action, '包裹正在派送中')
+})
+
+test('派送中轨迹未带派件员时，最新责任人回退为操作员', async () => {
+  const latest = await latestResponsibilityOf([
+    track('2026-12-27 19:01:25', '【ADL DS】包裹正在派送中。操作员【ADL-DS-Mc-02】', 'delivery', '派送'),
+  ])
+
+  assert.equal(latest?.person, 'ADL-DS-Mc-02')
+})
+
+test('强派后包裹回到网点，最新责任人仍取回仓操作员', async () => {
+  const latest = await latestResponsibilityOf([
+    track('2026-12-27 19:01:25', '【ADL DS】包裹正在派送中(派件员: ADL-Dar-085-Smiti Malik,ID: D21046283801,电话: ***)。操作员【ADL-DS-Mc-02】', 'delivery', '派送'),
+    track('2026-12-28 09:00:00', '【ADL DS】派件员已回到网点。操作员【ADL OP1】', '', '派送'),
+  ])
+
+  assert.equal(latest?.person, 'ADL OP1')
+  assert.equal(latest?.owner, 'in_warehouse')
+})
+
+test('强派的分配与派送中落在同一秒时，最新责任人不受轨迹顺序影响', async () => {
+  const time = '2026-12-27 19:01:25'
+  const assign = track(time, '【ADL DS】派送任务已分配给派件员(派件员：ADL-Dar-085-Smiti Malik,电话：***)，待派件员领取包裹。 操作员【ADL-DS-Mc-02】', '', '派送')
+  const dispatch = track(time, '【ADL DS】包裹正在派送中(派件员: ADL-Dar-085-Smiti Malik,ID: D21046283801,电话: ***)。操作员【ADL-DS-Mc-02】', 'delivery', '派送')
+
+  for (const tracks of [[assign, dispatch], [dispatch, assign]]) {
+    const latest = await latestResponsibilityOf(tracks)
+    assert.equal(latest?.person, 'ADL-Dar-085-Smiti Malik')
+    assert.equal(latest?.action, '包裹正在派送中')
+  }
 })

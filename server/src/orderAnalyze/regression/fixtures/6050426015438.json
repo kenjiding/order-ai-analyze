@@ -4,7 +4,7 @@
   "capturedAt": "2026-05-25T03:12:05.872Z",
   "expected": {
     "lossScope": "暂无异常",
-    "exceptionCategoryId": "退返商家",
+    "exceptionCategoryId": "已退返商家",
     "reason": ""
   },
   "tracks": [
